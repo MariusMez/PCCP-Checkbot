@@ -2,3 +2,10 @@
 *.log
 *.flag
 config.json
+
+# Fichiers d'état générés à chaque passage
+state.json
+state.json.tmp
+
+# IDE
+.idea/
