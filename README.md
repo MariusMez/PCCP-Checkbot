@@ -1,7 +1,9 @@
 # 🔭 PCCP Comet Watch — Observatoire R85 (Antibes)
 
-Surveille la page [PCCP du MPC](https://www.minorplanetcenter.net/iau/NEO/pccp_tabular.html)
-toutes les heures et vous alerte si de nouveaux objets sont observables depuis **R85**.
+Surveille la page [PCCP du MPC](https://data.minorplanetcenter.net/iau/NEO/pccp_tabular.html)
+et vous alerte (macOS et Discord) dès qu'un objet y devient observable depuis **R85**.
+Chaque objet n'est annoncé qu'une fois ; un objet pas encore observable, ou dont
+l'envoi a échoué, est réévalué à chaque passage.
 
 ---
 
@@ -41,6 +43,10 @@ Ajoutez la ligne suivante (remplacez le chemin par le vôtre) :
 
 Vérifiez avec `crontab -l`.
 
+> ⚠️ macOS interdit à cron de lire `~/Documents`, `~/Desktop` et `~/Downloads` :
+> le log de cron se remplit alors de `Operation not permitted`. Placez le dossier
+> ailleurs (par exemple `~/comet-watch`) ou donnez l'accès complet au disque à `/usr/sbin/cron`.
+
 > Voir la [documentation complète](DOCUMENTATION.md#6-planification-automatique)
 > pour plus de détails et l'alternative LaunchAgent.
 
@@ -54,15 +60,18 @@ python3 ~/comet-watch/check_pccp.py
 
 ---
 
-## Paramètres (en tête de `check_pccp.py`)
+## Configuration (`config.json`)
 
-| Variable | Valeur | Description |
-|----------|--------|-------------|
-| `MAX_MAG` | `21.0` | Magnitude limite de votre instrument |
-| `MIN_ALT_OBJ` | `20.0°` | Altitude minimale objet (évite l'atmosphère) |
-| `MAX_SUN_ALT` | `-12.0°` | Seuil nuit (crépuscule nautique) |
-| `OBS_LAT` | `43.60°N` | Latitude R85 |
-| `OBS_LON` | `7.07181°E` | Longitude R85 |
+Copiez `config.example.json` en `config.json` (ignoré par git : il contient l'URL du webhook).
+
+| Clé | Défaut | Description |
+|-----|--------|-------------|
+| `max_mag` | `21.0` | Magnitude limite de votre instrument |
+| `min_alt_obj` | `20.0` | Altitude minimale de l'objet (°) |
+| `max_sun_alt` | `-12.0` | Seuil nuit (-12 nautique, -18 astronomique) |
+| `obs_lat` / `obs_lon` | `43.60` / `7.07181` | Position de R85 (degrés N / E) |
+| `discord_enabled` / `discord_webhook_url` | `false` / — | Alertes Discord |
+| `macos_notify` | `true` | Notification macOS |
 
 ---
 
@@ -70,7 +79,5 @@ python3 ~/comet-watch/check_pccp.py
 
 | Fichier | Rôle |
 |---------|------|
-| `state.json` | Liste des objets déjà connus |
-| `watch.log` | Journal des vérifications |
-| `alert_pending.json` | Alerte en attente (supprimée après notification) |
-| `heartbeat_alert.flag` | Flag pour OpenClaw heartbeat |
+| `state.json` | Objets vus sur la PCCP et objets déjà annoncés |
+| `watch.log` | Journal des vérifications (via `cron_wrapper.sh`) |

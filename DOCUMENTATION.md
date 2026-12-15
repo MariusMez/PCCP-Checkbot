@@ -23,9 +23,9 @@
 
 **PCCP Comet Watch** est un script Python autonome (zéro dépendance externe) qui :
 
-- Télécharge toutes les heures le fichier `pccp.txt` depuis le
-  [Minor Planet Center (MPC)](https://www.minorplanetcenter.net/iau/NEO/pccp_tabular.html)
-- Détecte les **nouveaux objets** apparus depuis la dernière vérification
+- Télécharge à intervalle régulier le fichier `pccp.txt` depuis le
+  [Minor Planet Center (MPC)](https://data.minorplanetcenter.net/iau/NEO/pccp_tabular.html)
+- Détecte les **nouveaux objets**, et ceux qui deviennent observables après leur arrivée
 - Calcule si ces objets sont **observables depuis votre observatoire** (R85 — Antibes)
   en tenant compte de l'heure, de la position du Soleil et de l'altitude de l'objet
 - Envoie des **alertes** via :
@@ -51,10 +51,8 @@ comet-watch/
 ├── config.json                ← Configuration (à éditer)
 ├── cron_wrapper.sh            ← Lanceur shell (appelé par LaunchAgent/cron)
 ├── fr.gapra.r85.cometwatch.plist  ← LaunchAgent macOS
-├── state.json                 ← État : liste des objets déjà connus [auto-généré]
+├── state.json                 ← État : objets vus / déjà annoncés [auto-généré]
 ├── watch.log                  ← Journal des vérifications [auto-généré]
-├── alert_pending.json         ← Alerte en attente [auto-généré, supprimé après]
-├── heartbeat_alert.flag       ← Flag pour OpenClaw heartbeat [auto-généré]
 ├── DOCUMENTATION.md           ← Ce fichier
 └── README.md                  ← Guide de démarrage rapide
 ```
@@ -193,7 +191,12 @@ Dans `config.json` :
 
 ### Format du message Discord
 
-Chaque nouvel objet observable génère un **embed** Discord avec :
+Chaque objet génère un **embed** Discord, une seule fois, au premier passage où il
+est observable (nuit + altitude ≥ `min_alt_obj` + magnitude ≤ `max_mag`). Un objet
+pas encore observable reste en attente et sera annoncé s'il le devient. Si l'envoi
+échoue (réseau, Discord indisponible), il est retenté au passage suivant.
+
+L'embed contient :
 
 - 🟢 Vert si observable **maintenant**
 - 🟡 Orange si observable **ce soir**
@@ -315,7 +318,9 @@ L'algorithme scrute les 25 prochaines heures par pas de 10 minutes et identifie
 les plages où simultanément :
 - Altitude du Soleil < `max_sun_alt` (nuit)
 - Altitude de l'objet ≥ `min_alt_obj`
-- Magnitude ≤ `max_mag`
+
+Un objet n'est considéré observable que s'il existe au moins une telle plage et que
+sa magnitude est ≤ `max_mag`. Un objet haut seulement en plein jour n'est pas annoncé.
 
 ### Précision
 
@@ -336,14 +341,12 @@ Cette précision est largement suffisante pour la planification d'observations.
 # Vérification manuelle
 python3 ~/comet-watch/check_pccp.py
 
-# Réinitialiser l'état (simule un premier lancement — tous les objets seront "nouveaux")
+# Réinitialiser l'état (simule un premier lancement : liste affichée, sans alerte)
 rm ~/comet-watch/state.json && python3 ~/comet-watch/check_pccp.py
 
 # Voir le journal
 tail -50 ~/comet-watch/watch.log
 
-# Voir l'alerte en attente (si elle existe)
-cat ~/comet-watch/alert_pending.json
 
 # Tester le wrapper complet
 bash ~/comet-watch/cron_wrapper.sh
@@ -355,10 +358,8 @@ bash ~/comet-watch/cron_wrapper.sh
 
 | Fichier               | Description                                            | Sûr à supprimer ? |
 |-----------------------|--------------------------------------------------------|-------------------|
-| `state.json`          | Désignations des objets déjà connus                    | Oui (repart à zéro) |
+| `state.json`          | Objets vus sur la PCCP (`seen`) et déjà annoncés (`notified`) | Oui (repart à zéro) |
 | `watch.log`           | Journal horodaté de chaque vérification                | Oui               |
-| `alert_pending.json`  | Rapport de la dernière alerte non encore acquittée     | Oui               |
-| `heartbeat_alert.flag`| Flag pour OpenClaw heartbeat                           | Oui               |
 
 ---
 
@@ -367,8 +368,8 @@ bash ~/comet-watch/cron_wrapper.sh
 ### "Aucun objet récupéré (erreur réseau)"
 
 - Vérifiez votre connexion internet
-- Testez : `curl https://www.minorplanetcenter.net/iau/NEO/pccp.txt`
-- Le MPC peut être temporairement indisponible — le script réessaiera à la prochaine heure
+- Testez : `curl https://data.minorplanetcenter.net/iau/NEO/pccp.txt`
+- Le MPC peut être temporairement indisponible — le script réessaiera au prochain passage
 
 ### Les notifications macOS n'apparaissent pas
 

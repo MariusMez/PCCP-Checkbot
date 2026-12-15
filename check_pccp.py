@@ -30,10 +30,8 @@ import platform
 SCRIPT_DIR  = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(SCRIPT_DIR, "config.json")
 STATE_FILE  = os.path.join(SCRIPT_DIR, "state.json")
-ALERT_FILE  = os.path.join(SCRIPT_DIR, "alert_pending.json")
-FLAG_FILE   = os.path.join(SCRIPT_DIR, "heartbeat_alert.flag")
-PCCP_URL    = "https://www.minorplanetcenter.net/iau/NEO/pccp.txt"
-PCCP_PAGE   = "https://www.minorplanetcenter.net/iau/NEO/pccp_tabular.html"
+PCCP_URL    = "https://data.minorplanetcenter.net/iau/NEO/pccp.txt"
+PCCP_PAGE   = "https://data.minorplanetcenter.net/iau/NEO/pccp_tabular.html"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -136,10 +134,13 @@ def sun_alt(jd: float, lat: float, lon: float) -> float:
     return altitude(ra, dec, jd, lat, lon)
 
 
-def observable_window(ra_h: float, dec_d: float, jd0: float,
-                      lat: float, lon: float,
-                      min_alt: float, max_sun: float) -> str:
-    """Retourne la première fenêtre d'observabilité dans les 25h (UTC)."""
+def night_windows(ra_h: float, dec_d: float, jd0: float,
+                  lat: float, lon: float,
+                  min_alt: float, max_sun: float) -> list:
+    """
+    Créneaux (début, fin) en jours juliens, dans les 25 prochaines heures,
+    où il fait nuit ET où l'objet est au-dessus de min_alt (2 au maximum).
+    """
     windows, in_w, w_start = [], False, None
     for step in range(0, 25 * 60, 10):
         jd = jd0 + step / 1440.0
@@ -153,7 +154,11 @@ def observable_window(ra_h: float, dec_d: float, jd0: float,
             break
     if in_w:
         windows.append((w_start, jd0 + 25 / 24.0))
+    return windows[:2]
 
+
+def format_windows(windows: list) -> str:
+    """Texte des créneaux d'observation (heures UTC)."""
     if not windows:
         return "Pas de créneau dans les 25 prochaines heures"
 
@@ -162,12 +167,12 @@ def observable_window(ra_h: float, dec_d: float, jd0: float,
         hh, mm = int(frac * 24), int((frac * 24 % 1) * 60)
         return f"{hh:02d}:{mm:02d} UTC"
 
-    return " | ".join(f"{fmt(s)} → {fmt(e)}" for s, e in windows[:2])
+    return " | ".join(f"{fmt(s)} → {fmt(e)}" for s, e in windows)
 
 
 def max_alt_24h(ra_h: float, dec_d: float, jd0: float,
                 lat: float, lon: float) -> float:
-    """Altitude max dans les 24h suivantes (degrés)."""
+    """Altitude max dans les 24h suivantes (degrés), de jour comme de nuit."""
     return max(altitude(ra_h, dec_d, jd0 + s / 1440.0, lat, lon)
                for s in range(0, 24 * 60, 5))
 
@@ -177,6 +182,38 @@ def format_ra(ra_h: float) -> str:
     m = int((ra_h - h) * 60)
     s = int(((ra_h - h) * 3600) % 60)
     return f"{h:02d}h {m:02d}m {s:02d}s"
+
+
+def evaluate(obj: dict, jd_now: float, is_night: bool, cfg: dict) -> dict:
+    """
+    Observabilité d'un objet depuis l'observatoire. Renvoie une copie de
+    l'objet complétée de : alt_now, max_alt, obs_now, observable, window, reasons.
+    """
+    lat, lon = cfg["obs_lat"], cfg["obs_lon"]
+    min_alt, max_sun, max_mag = cfg["min_alt_obj"], cfg["max_sun_alt"], cfg["max_mag"]
+    ra_h, dec_d, mag = obj["ra_h"], obj["dec_d"], obj["mag"]
+
+    alt_now = altitude(ra_h, dec_d, jd_now, lat, lon)
+    mx_alt  = max_alt_24h(ra_h, dec_d, jd_now, lat, lon)
+    windows = night_windows(ra_h, dec_d, jd_now, lat, lon, min_alt, max_sun)
+    bright  = mag <= max_mag
+
+    reasons = []
+    if not bright:
+        reasons.append(f"trop faible (mag {mag:.1f} > limite {max_mag})")
+    if not windows:
+        if mx_alt < min_alt:
+            reasons.append(f"jamais > {min_alt}° (max {mx_alt:.1f}°)")
+        else:
+            reasons.append(f"au-dessus de {min_alt}° seulement en plein jour")
+
+    return {**obj,
+            "alt_now":    alt_now,
+            "max_alt":    mx_alt,
+            "obs_now":    bright and is_night and alt_now >= min_alt,
+            "observable": bright and bool(windows),
+            "window":     format_windows(windows),
+            "reasons":    reasons}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -225,20 +262,39 @@ def fetch_pccp() -> list:
 # ═══════════════════════════════════════════════════════════════════════════
 # État persistant
 # ═══════════════════════════════════════════════════════════════════════════
+#
+#   seen       : désignations présentes sur la PCCP au passage précédent
+#   notified   : désignations déjà annoncées (et toujours sur la PCCP)
+#   last_check : date du dernier passage (None = premier lancement)
+#
+# Un objet est annoncé une seule fois, au premier passage où il est
+# observable. Tant qu'il ne l'est pas, ou si l'envoi Discord échoue,
+# il reste hors de « notified » et il est réévalué au passage suivant.
 
 def load_state() -> dict:
+    state = {}
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE) as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"known": [], "last_check": None}
+                state = json.load(f)
+        except Exception as e:
+            print(f"[WARN] state.json illisible, repart de zéro : {e}", file=sys.stderr)
+    if "known" in state and "notified" not in state:
+        # Ancien format {"known": [...]} : tous les objets connus sont tenus
+        # pour déjà annoncés, afin de ne pas les republier sur Discord.
+        known = state.pop("known")
+        state["seen"], state["notified"] = list(known), list(known)
+    state.setdefault("seen", [])
+    state.setdefault("notified", [])
+    state.setdefault("last_check", None)
+    return state
 
 
 def save_state(s: dict):
-    with open(STATE_FILE, "w") as f:
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(s, f, indent=2)
+    os.replace(tmp, STATE_FILE)   # écriture atomique : jamais de state.json tronqué
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -265,15 +321,16 @@ def notify_macos(title: str, body: str, subtitle: str = "", sound: str = "Glass"
 # Notification Discord (webhook)
 # ═══════════════════════════════════════════════════════════════════════════
 
-def notify_discord(cfg: dict, objects_info: list, time_str: str):
+def notify_discord(cfg: dict, objects_info: list, time_str: str) -> set:
     """
     Envoie un message embed Discord via webhook.
-    objects_info : liste de dicts avec les clés de chaque objet + 'status', 'window'
+    objects_info : objets complétés par evaluate()
+    Renvoie les désignations effectivement publiées.
     """
     webhook_url = cfg.get("discord_webhook_url", "").strip()
     if not webhook_url:
         print("[WARN] discord_webhook_url non défini dans config.json", file=sys.stderr)
-        return
+        return set()
 
     mention = cfg.get("discord_mention", "")
 
@@ -310,6 +367,7 @@ def notify_discord(cfg: dict, objects_info: list, time_str: str):
         })
 
     # Discord limite à 10 embeds par message
+    sent = set()
     for i in range(0, len(embeds), 10):
         payload = {"embeds": embeds[i:i+10]}
         if mention and i == 0:
@@ -324,30 +382,70 @@ def notify_discord(cfg: dict, objects_info: list, time_str: str):
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=10) as r:
-                status = r.status
-                if status not in (200, 204):
-                    print(f"[WARN] Discord webhook réponse inattendue : {status}",
+                if r.status in (200, 204):
+                    sent |= {o["desig"] for o in objects_info[i:i+10]}
+                else:
+                    print(f"[WARN] Discord webhook réponse inattendue : {r.status}",
                           file=sys.stderr)
         except Exception as e:
             print(f"[ERROR] Discord webhook : {e}", file=sys.stderr)
+    return sent
+
+
+def announce(cfg: dict, objs: list, time_str: str) -> set:
+    """Envoie les alertes ; renvoie les désignations effectivement annoncées."""
+    desigs   = [o["desig"] for o in objs]
+    count    = len(desigs)
+    plural_e = "s" if count > 1 else ""
+
+    if cfg.get("macos_notify", True):
+        notify_macos(
+            title    = f"🔭 Nouvelle{plural_e} comète{plural_e} PCCP — R85",
+            subtitle = f"{count} objet{plural_e} observable{plural_e} depuis Antibes",
+            body     = ", ".join(desigs),
+            sound    = cfg.get("macos_sound", "Glass"),
+        )
+
+    if cfg.get("discord_enabled", False):
+        return notify_discord(cfg, objs, time_str)
+    return set(desigs)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Main
 # ═══════════════════════════════════════════════════════════════════════════
 
+def object_lines(o: dict, is_new: bool) -> list:
+    """Bloc texte détaillé d'un objet pour le rapport console."""
+    lines = [
+        f"\n• Désignation : {o['desig']}"
+        + ("" if is_new else "  (déjà sur la PCCP, pas encore annoncé)"),
+        f"  Score PCCP   : {o['score']}%",
+        f"  Découverte   : {o['disc']}",
+        f"  Mise à jour  : {o['updated']}",
+        f"  Position     : RA {format_ra(o['ra_h'])}  Dec {o['dec_d']:+.2f}°",
+        f"  Magnitude    : {o['mag']:.1f}",
+        f"  Observations : {o.get('nobs', '?')}  (arc : {o.get('arc', '?')} j)",
+        f"  Altitude now : {o['alt_now']:.1f}°  (max 24h : {o['max_alt']:.1f}°)",
+    ]
+    if o["obs_now"]:
+        lines.append(f"  🟢 OBSERVABLE MAINTENANT depuis R85 ! → {o['window']}")
+    elif o["observable"]:
+        lines.append(f"  🟡 Observable ce soir → {o['window']}")
+    else:
+        lines.append(f"  🔴 Non observable : {', '.join(o['reasons'])}"
+                     " — sera annoncé s'il le devient")
+    return lines
+
+
 def main():
     cfg = load_config()
 
-    lat     = cfg["obs_lat"]
-    lon     = cfg["obs_lon"]
-    min_alt = cfg["min_alt_obj"]
     max_sun = cfg["max_sun_alt"]
-    max_mag = cfg["max_mag"]
 
     now      = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     jd_now   = julian_day(now)
-    s_alt    = sun_alt(jd_now, lat, lon)
+    s_alt    = sun_alt(jd_now, cfg["obs_lat"], cfg["obs_lon"])
     is_night = s_alt < max_sun
     time_str = now.strftime("%Y-%m-%d %H:%M UTC")
 
@@ -361,16 +459,18 @@ def main():
         print(f"[{time_str}] Aucun objet récupéré (erreur réseau ?).")
         return
 
-    # ── Détection nouveaux objets ────────────────────────────────────────
+    # ── Objets à évaluer ────────────────────────────────────────────────
     state      = load_state()
-    known      = set(state.get("known", []))
+    first_run  = state["last_check"] is None
     current    = {o["desig"] for o in objects}
-    new_desigs = current - known
-    first_run  = len(known) == 0
+    new_desigs = current - set(state["seen"])
+    notified   = set(state["notified"]) & current   # oublie les objets sortis de la PCCP
 
-    state["known"] = list(current)
-    state["last_check"] = time_str
-    save_state(state)
+    # Tout objet pas encore annoncé est réévalué : nouveau, resté non
+    # observable jusqu'ici, ou dont l'envoi a échoué au passage précédent.
+    pending  = [evaluate(o, jd_now, is_night, cfg)
+                for o in objects if o["desig"] not in notified]
+    to_alert = [o for o in pending if o["observable"]]
 
     # ── Rapport texte ────────────────────────────────────────────────────
     lines = [
@@ -380,97 +480,49 @@ def main():
         "",
     ]
 
-    alert_objects  = []   # désignations à notifier
-    discord_embeds = []   # données pour Discord
-
-    if new_desigs:
-        lines += ["═" * 50, "🆕 NOUVEAUX OBJETS SUR LA PCCP", "═" * 50]
-
-        for obj in objects:
-            if obj["desig"] not in new_desigs:
-                continue
-
-            ra_h, dec_d, mag = obj["ra_h"], obj["dec_d"], obj["mag"]
-            alt_now = altitude(ra_h, dec_d, jd_now, lat, lon)
-            mx_alt  = max_alt_24h(ra_h, dec_d, jd_now, lat, lon)
-
-            obs_now     = is_night and alt_now >= min_alt and mag <= max_mag
-            obs_tonight = mx_alt >= min_alt and mag <= max_mag
-
-            lines += [
-                f"\n• Désignation : {obj['desig']}",
-                f"  Score PCCP   : {obj['score']}%",
-                f"  Découverte   : {obj['disc']}",
-                f"  Mise à jour  : {obj['updated']}",
-                f"  Position     : RA {format_ra(ra_h)}  Dec {dec_d:+.2f}°",
-                f"  Magnitude    : {mag:.1f}",
-                f"  Observations : {obj.get('nobs', '?')}  (arc : {obj.get('arc', '?')} j)",
-                f"  Altitude now : {alt_now:.1f}°  (max 24h : {mx_alt:.1f}°)",
-            ]
-
-            window = ""
-            if obs_now:
-                lines.append("  🟢 OBSERVABLE MAINTENANT depuis R85 !")
-                window = "Actuellement observable"
-                alert_objects.append(obj["desig"])
-                discord_embeds.append({**obj, "alt_now": alt_now, "max_alt": mx_alt,
-                                       "obs_now": True, "window": window})
-            elif obs_tonight:
-                window = observable_window(ra_h, dec_d, jd_now, lat, lon, min_alt, max_sun)
-                lines.append(f"  🟡 Observable ce soir → {window}")
-                alert_objects.append(obj["desig"])
-                discord_embeds.append({**obj, "alt_now": alt_now, "max_alt": mx_alt,
-                                       "obs_now": False, "window": window})
-            else:
-                reasons = []
-                if mag > max_mag:
-                    reasons.append(f"trop faible (mag {mag:.1f} > limite {max_mag})")
-                if mx_alt < min_alt:
-                    reasons.append(f"jamais > {min_alt}° (max {mx_alt:.1f}°)")
-                lines.append(f"  🔴 Non observable : {', '.join(reasons)}")
-                # ← pas d'ajout à discord_embeds : objet ignoré dans Discord
-
-        lines += ["", f"🔗 {PCCP_PAGE}"]
-
-    elif first_run:
+    if first_run:
         lines.append("📋 Liste initiale (premier lancement) :")
-        for obj in objects:
-            a   = altitude(obj["ra_h"], obj["dec_d"], jd_now, lat, lon)
-            mx  = max_alt_24h(obj["ra_h"], obj["dec_d"], jd_now, lat, lon)
-            ico = ("🟢" if (is_night and a >= min_alt and obj["mag"] <= max_mag)
-                   else "🟡" if (mx >= min_alt and obj["mag"] <= max_mag) else "🔴")
-            nobs_str = f"  nobs={obj.get('nobs', '?')}" if obj.get('nobs') is not None else ""
-            lines.append(f"  {ico} {obj['desig']}  mag={obj['mag']:.1f}  alt={a:.1f}°{nobs_str}")
-        lines.append("\n✅ État initial enregistré. Surveillance active toutes les heures.")
+        for o in pending:
+            ico = "🟢" if o["obs_now"] else "🟡" if o["observable"] else "🔴"
+            nobs_str = f"  nobs={o['nobs']}" if o.get("nobs") is not None else ""
+            lines.append(f"  {ico} {o['desig']}  mag={o['mag']:.1f}  alt={o['alt_now']:.1f}°{nobs_str}")
+        lines.append("\n✅ État initial enregistré, sans alerte. "
+                     "Les objets 🔴 seront annoncés s'ils deviennent observables.")
+        # Pas d'alerte au premier lancement : les objets observables sont
+        # tenus pour connus, les autres restent en attente.
+        notified |= {o["desig"] for o in to_alert}
+        to_alert = []
     else:
-        lines.append("✓ Aucun nouvel objet depuis la dernière vérification.")
+        shown   = [o for o in pending if o["observable"] or o["desig"] in new_desigs]
+        waiting = [o["desig"] for o in pending
+                   if not o["observable"] and o["desig"] not in new_desigs]
+        if shown:
+            lines += ["═" * 50, "🆕 NOUVEAUX OBJETS / DEVENUS OBSERVABLES", "═" * 50]
+            for o in shown:
+                lines += object_lines(o, o["desig"] in new_desigs)
+            lines += ["", f"🔗 {PCCP_PAGE}"]
+        else:
+            lines.append("✓ Aucun nouvel objet depuis la dernière vérification.")
+        if waiting:
+            lines.append(f"⏳ En attente (pas encore observables) : {', '.join(waiting)}")
 
-    report = "\n".join(lines)
-    print(report)
+    print("\n".join(lines))
 
     # ── Notifications ────────────────────────────────────────────────────
-    if alert_objects:
-        # Fichier d'alerte (heartbeat OpenClaw)
-        with open(ALERT_FILE, "w") as f:
-            json.dump({"time": time_str, "objects": alert_objects, "report": report}, f, indent=2)
-        open(FLAG_FILE, "w").close()
+    if to_alert:
+        sent = announce(cfg, to_alert, time_str)
+        notified |= sent
+        failed = [o["desig"] for o in to_alert if o["desig"] not in sent]
+        if failed:
+            print(f"[WARN] Non annoncé(s) : {', '.join(failed)} — nouvel essai au prochain passage",
+                  file=sys.stderr)
 
-        count    = len(alert_objects)
-        plural_e = "s" if count > 1 else ""
-        obs_list = ", ".join(alert_objects)
-
-        # macOS
-        if cfg.get("macos_notify", True):
-            notify_macos(
-                title    = f"🔭 Nouvelle{plural_e} comète{plural_e} PCCP — R85",
-                subtitle = f"{count} objet{plural_e} observable{plural_e} depuis Antibes",
-                body     = obs_list,
-                sound    = cfg.get("macos_sound", "Glass"),
-            )
-
-        # Discord — discord_embeds ne contient déjà que les objets observables
-        if cfg.get("discord_enabled", False):
-            notify_discord(cfg, discord_embeds, time_str)
+    # L'état n'est enregistré qu'après l'envoi : un objet n'entre dans
+    # « notified » que s'il a réellement été annoncé.
+    state["seen"]       = sorted(current)
+    state["notified"]   = sorted(notified)
+    state["last_check"] = time_str
+    save_state(state)
 
 
 if __name__ == "__main__":
