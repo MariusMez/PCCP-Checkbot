@@ -133,6 +133,16 @@ Voir [section 6](#6-planification-automatique-launchagent).
   "max_sun_alt": -12.0,     // Seuil nuit : -12 nautique, -18 astronomique
   "max_mag":     21.0,      // Magnitude limite de votre instrument
 
+  "ephemerides": true,      // Joindre les éphémérides MPC aux alertes Discord
+  "obs_code":    "R85",     // Code MPC de l'observatoire ("" = lon/lat/alt ci-dessus)
+
+  "fwhm_arcsec":        3.0,   // FWHM typique (") : filé maximal toléré par pose
+  "max_sub_exposure_s": 60,    // Pose unitaire la plus longue utilisée (s)
+  "ref_mag":            21.0,  // Magnitude de référence…
+  "ref_stack_min":      180,   // …mesurable avec ce temps de pose cumulé (min)
+  "n_measures":         3,     // Mesures astrométriques visées par nuit
+  "min_session_min":    30,    // Durée de session plancher (min)
+
   "macos_notify": true,     // Activer les notifications macOS
   "macos_sound":  "Glass",  // Son : Glass, Ping, Sosumi, Basso, Hero, Frog…
 
@@ -196,12 +206,45 @@ est observable (nuit + altitude ≥ `min_alt_obj` + magnitude ≤ `max_mag`). Un
 pas encore observable reste en attente et sera annoncé s'il le devient. Si l'envoi
 échoue (réseau, Discord indisponible), il est retenté au passage suivant.
 
-L'embed contient :
+Chaque objet fait l'objet d'un message à deux embeds.
 
-- 🟢 Vert si observable **maintenant**
-- 🟡 Orange si observable **ce soir**
-- Champs : score PCCP, magnitude, RA/Dec, altitude, fenêtre d'observation
-- Lien direct vers la page PCCP du MPC
+**1. L'alerte**
+
+- 🟢 Vert si observable **maintenant**, 🟡 orange si observable **ce soir**
+- **Désignation temporaire** dans un bloc de code : un clic (ou un appui long sur
+  mobile) la copie
+- Score PCCP, magnitude, RA/Dec, altitude, fenêtre d'observation (UTC et heure locale
+  de chaque lecteur)
+- **Déplacement vu de l'observatoire** : vitesse en "/min et angle de position (P.A.,
+  compté du nord vers l'est)
+- **Lune** : fraction éclairée, distance à l'objet, présence pendant la fenêtre, et
+  incidence (nulle, faible, modérée, forte)
+- **Poses conseillées (Tycho)** : pose unitaire, nombre de poses par mesure, durée
+  minimale de session, avec un avertissement si la fenêtre est trop courte
+- **Meilleur créneau** : la plage de cette durée où l'objet est le plus haut, en évitant
+  la Lune si possible
+
+**2. Les éphémérides** : positions topocentriques J2000 au pas de 30 min, pour les
+heures où il fait nuit et où l'objet dépasse `min_alt_obj`, avec altitude, vitesse et
+P.A. Le titre renvoie vers les éphémérides complètes du MPC.
+
+Si le service d'éphémérides du MPC ne répond pas, l'alerte part quand même, sans ces
+compléments.
+
+### Règles de calcul des conseils
+
+Les éphémérides viennent du service de la PCCP (`confirmeph2.cgi`), calculées par le
+MPC pour le code `obs_code`.
+
+| Conseil | Règle |
+|---------|-------|
+| Pose unitaire | L'objet ne doit pas filer de plus d'une FWHM : `60 × fwhm_arcsec / vitesse("/min)`, plafonné à `max_sub_exposure_s`, arrondi à une valeur usuelle inférieure |
+| Poses par mesure | `ref_stack_min` minutes cumulées pour `ref_mag`, multiplié par `10^(0,8 × Δmag)` (fond de ciel dominant : 1 magnitude de plus demande 6,3 fois plus de temps) |
+| Durée minimale | `n_measures` mesures, avec un plancher de `min_session_min` |
+| Incidence de la Lune | Nulle si elle est couchée pendant toute la fenêtre ; sinon faible sous 25 % d'éclairement ; forte à moins de 30° de l'objet, ou à moins de 60° au-delà de 75 % ; modérée au-delà de 50 % ou à moins de 60° ; faible dans les autres cas |
+| Meilleur créneau | Plage de la durée minimale maximisant l'altitude, pénalisée quand la Lune est levée |
+
+Ces règles sont indicatives : ajustez `ref_stack_min` d'après vos résultats réels.
 
 ---
 
@@ -341,6 +384,12 @@ Cette précision est largement suffisante pour la planification d'observations.
 # Vérification manuelle
 python3 ~/comet-watch/check_pccp.py
 
+# Aperçu du message Discord d'un objet présent sur la PCCP (rien n'est publié ni modifié)
+python3 ~/comet-watch/check_pccp.py --preview C471271
+
+# Idem, et publication sur Discord comme message marqué « TEST »
+python3 ~/comet-watch/check_pccp.py --preview C471271 --send
+
 # Réinitialiser l'état (simule un premier lancement : liste affichée, sans alerte)
 rm ~/comet-watch/state.json && python3 ~/comet-watch/check_pccp.py
 
@@ -419,15 +468,15 @@ log show --predicate 'process == "launchd"' --last 1h | grep cometwatch
 
 Améliorations possibles :
 
-- [ ] Calcul de l'élongation lunaire (éviter la Pleine Lune)
+- [x] Incidence de la Lune (phase, distance, altitude — via les éphémérides MPC)
 - [ ] Génération d'une carte céleste (position sur fond d'étoiles)
 - [ ] Notification par email (SMTP)
 - [ ] Interface web légère (Flask/FastAPI) pour consulter le statut
-- [ ] Ephémérides MPC directes via l'API (coordonnées précises au lieu de RA/Dec bruts)
+- [x] Éphémérides MPC topocentriques jointes aux alertes
 - [ ] Filtre par constellation ou région du ciel
 - [ ] Support Windows (notification via `win10toast`)
 
 ---
 
-*PCCP Comet Watch v1.1 — GAPRA / Observatoire R85, Antibes*
+*PCCP Comet Watch v1.2 — GAPRA / Observatoire R85, Antibes*
 *Données : [Minor Planet Center](https://www.minorplanetcenter.net) — IAU*

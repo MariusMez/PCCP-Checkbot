@@ -22,7 +22,10 @@ import urllib.error
 import urllib.parse
 import datetime
 import os
+import re
 import sys
+import time
+import argparse
 import subprocess
 import platform
 
@@ -32,6 +35,8 @@ CONFIG_FILE = os.path.join(SCRIPT_DIR, "config.json")
 STATE_FILE  = os.path.join(SCRIPT_DIR, "state.json")
 PCCP_URL    = "https://data.minorplanetcenter.net/iau/NEO/pccp.txt"
 PCCP_PAGE   = "https://data.minorplanetcenter.net/iau/NEO/pccp_tabular.html"
+MPC_EPH_URL = "https://minorplanetcenter.net/cgi-bin/confirmeph2.cgi"
+USER_AGENT  = "CometWatch-R85/1.2"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -48,6 +53,18 @@ DEFAULT_CONFIG = {
     "min_alt_obj": 20.0,   # altitude min objet (degrés)
     "max_sun_alt": -12.0,  # crépuscule nautique (-18 = astronomique)
     "max_mag":     21.0,   # magnitude limite de l'instrument
+
+    # Éphémérides MPC (topocentriques) jointes aux alertes Discord
+    "ephemerides": True,
+    "obs_code":    "R85",  # code MPC de l'observatoire ("" = lon/lat/alt ci-dessus)
+
+    # Conseils de pose (Tycho) — à ajuster selon l'instrument
+    "fwhm_arcsec":        3.0,    # FWHM typique : filé max toléré par pose (")
+    "max_sub_exposure_s": 60,     # pose unitaire la plus longue utilisée (s)
+    "ref_mag":            21.0,   # magnitude de référence…
+    "ref_stack_min":      180,    # …mesurable avec ce temps de pose cumulé (min)
+    "n_measures":         3,      # mesures astrométriques visées par nuit
+    "min_session_min":    30,     # durée de session plancher (min)
 
     # Notifications macOS
     "macos_notify": True,
@@ -187,7 +204,7 @@ def format_ra(ra_h: float) -> str:
 def evaluate(obj: dict, jd_now: float, is_night: bool, cfg: dict) -> dict:
     """
     Observabilité d'un objet depuis l'observatoire. Renvoie une copie de
-    l'objet complétée de : alt_now, max_alt, obs_now, observable, window, reasons.
+    l'objet complétée de : alt_now, max_alt, obs_now, observable, window(s), reasons.
     """
     lat, lon = cfg["obs_lat"], cfg["obs_lon"]
     min_alt, max_sun, max_mag = cfg["min_alt_obj"], cfg["max_sun_alt"], cfg["max_mag"]
@@ -213,6 +230,7 @@ def evaluate(obj: dict, jd_now: float, is_night: bool, cfg: dict) -> dict:
             "obs_now":    bright and is_night and alt_now >= min_alt,
             "observable": bright and bool(windows),
             "window":     format_windows(windows),
+            "windows":    windows,
             "reasons":    reasons}
 
 
@@ -224,7 +242,7 @@ def fetch_pccp() -> list:
     """Télécharge et parse pccp.txt du MPC."""
     try:
         req = urllib.request.Request(PCCP_URL,
-                                     headers={"User-Agent": "CometWatch-R85/1.1"})
+                                     headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=20) as r:
             raw = r.read().decode("utf-8", errors="replace")
     except Exception as e:
@@ -257,6 +275,280 @@ def fetch_pccp() -> list:
         except (ValueError, IndexError):
             continue
     return objects
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Éphémérides MPC et plan d'observation
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# Le MPC calcule, pour l'observatoire, des éphémérides topocentriques au pas
+# de 30 min : position, vitesse apparente ("/min), angle de position du
+# déplacement, altitude de l'objet et du Soleil, phase / distance / altitude
+# de la Lune. On en tire le tableau pour le pointage (NINA) et les conseils
+# de pose (Tycho).
+
+EPH_STEP_MIN = 30
+NICE_SUBS    = (1, 2, 3, 5, 8, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300)
+
+
+def eph_query(cfg: dict, desigs: list) -> str:
+    """Paramètres du formulaire d'éphémérides de la PCCP, pour ces objets."""
+    q = [("mb", "-30"), ("mf", "30"), ("dl", "-90"), ("du", "+90"),
+         ("nl", "0"), ("nu", "100"), ("sort", "d"), ("W", "j")]
+    q += [("obj", d) for d in desigs]
+    code = str(cfg.get("obs_code", "")).strip()
+    if code:
+        q += [("Parallax", "1"), ("obscode", code),
+              ("long", ""), ("lat", ""), ("alt", "")]
+    else:
+        q += [("Parallax", "2"), ("obscode", "500"), ("long", cfg["obs_lon"]),
+              ("lat", cfg["obs_lat"]), ("alt", cfg["obs_alt"])]
+    q += [("int", "1"),    # pas de 30 min
+          ("start", "0"), ("raty", "a"),
+          ("mot", "m"),    # vitesse en "/min
+          ("dmot", "p"),   # vitesse totale + angle de position
+          ("out", "f"), ("sun", "x"), ("oalt", "-90")]
+    return urllib.parse.urlencode(q)
+
+
+def parse_ephemerides(raw: str) -> dict:
+    """Page de résultats du MPC → {désignation: [lignes d'éphéméride]}."""
+    out, cur = {}, None
+    for line in raw.splitlines():
+        m = re.match(r"\s*<p><b>([^<\s]+)</b>", line)
+        if m:
+            cur = out.setdefault(m.group(1), [])
+            continue
+        if cur is None:
+            continue
+        p = line.split("<a ")[0].split()
+        if len(p) < 20 or len(p[0]) != 4 or not p[0].isdigit():
+            continue
+        try:
+            hhmm = p[3]
+            hh, mi = (int(hhmm), 0) if len(hhmm) <= 2 else (int(hhmm[:2]), int(hhmm[2:4]))
+            cur.append(dict(
+                dt=datetime.datetime(int(p[0]), int(p[1]), int(p[2]), hh, mi),
+                ra=" ".join(p[4:7]), dec=" ".join(p[7:10]),
+                elong=float(p[10]), v=float(p[11]),
+                rate=float(p[12]), pa=float(p[13]),        # "/min, degrés
+                az=int(p[14]), alt=int(p[15]), sun_alt=int(p[16]),
+                moon_phase=float(p[17]),                    # fraction éclairée 0–1
+                moon_dist=int(p[18]), moon_alt=int(p[19])))
+        except ValueError:
+            continue
+    return out
+
+
+def fetch_ephemerides(cfg: dict, desigs: list) -> dict:
+    """Éphémérides MPC des objets demandés ({} si le service ne répond pas)."""
+    if not desigs:
+        return {}
+    try:
+        req = urllib.request.Request(MPC_EPH_URL,
+                                     data=eph_query(cfg, desigs).encode("ascii"),
+                                     headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read().decode("latin-1", errors="replace")
+    except Exception as e:
+        print(f"[WARN] Éphémérides MPC indisponibles : {e}", file=sys.stderr)
+        return {}
+    return parse_ephemerides(raw)
+
+
+def hm(dt: datetime.datetime) -> str:
+    return dt.strftime("%H:%M")
+
+
+def fmt_dur(minutes: float) -> str:
+    if minutes < 1:
+        return "moins d'1 min"
+    if minutes < 90:
+        return f"{round(minutes)} min"
+    h, m = divmod(round(minutes), 60)
+    return f"{h} h {m:02d}"
+
+
+def span_min(run: list) -> float:
+    return (run[-1]["dt"] - run[0]["dt"]).total_seconds() / 60.0
+
+
+def split_runs(rows: list) -> list:
+    """Regroupe des lignes d'éphéméride en plages continues."""
+    runs = []
+    for r in rows:
+        if runs and r["dt"] - runs[-1][-1]["dt"] <= datetime.timedelta(minutes=EPH_STEP_MIN):
+            runs[-1].append(r)
+        else:
+            runs.append([r])
+    return runs
+
+
+def tycho_advice(mag: float, run: list, cfg: dict) -> dict:
+    """
+    Conseils de pose pour un empilement synthétique (Tycho).
+
+    Pose unitaire : l'objet ne doit pas filer de plus d'une FWHM par pose,
+      t ≤ 60 × FWHM / vitesse("/min), plafonné à max_sub_exposure_s.
+    Temps cumulé par mesure : ref_stack_min pour ref_mag, puis un facteur
+      10^(0,8 × Δmag) (fond de ciel dominant : SNR ∝ √t).
+    Durée de session : n_measures mesures, avec un plancher min_session_min.
+    """
+    rate    = max(r["rate"] for r in run)
+    t_trail = 60.0 * cfg["fwhm_arcsec"] / rate if rate > 0 else float("inf")
+    t_max   = min(t_trail, cfg["max_sub_exposure_s"])
+    sub     = max([t for t in NICE_SUBS + (cfg["max_sub_exposure_s"],) if t <= t_max] or [1])
+
+    stack_min   = cfg["ref_stack_min"] * 10 ** (0.8 * (mag - cfg["ref_mag"]))
+    n_sub       = max(1, math.ceil(stack_min * 60.0 / sub))
+    stack_min   = n_sub * sub / 60.0
+    session_min = max(cfg["n_measures"] * stack_min, cfg["min_session_min"])
+    window_min  = span_min(run)
+
+    warning = None
+    if stack_min > window_min:
+        warning = (f"une seule mesure demande {fmt_dur(stack_min)} de pose : "
+                   f"hors de portée sur cette fenêtre ({fmt_dur(window_min)})")
+    elif session_min > window_min:
+        n_fit = int(window_min // stack_min)
+        warning = (f"fenêtre de {fmt_dur(window_min)} : de quoi faire {n_fit} mesure"
+                   f"{'s' if n_fit > 1 else ''} sur {cfg['n_measures']}")
+
+    return dict(sub=sub, t_trail=t_trail, trail_limited=t_trail < cfg["max_sub_exposure_s"],
+                n_sub=n_sub, stack_min=stack_min, session_min=session_min,
+                window_min=window_min, warning=warning)
+
+
+def moon_impact(run: list, waxing: bool) -> dict:
+    """Gêne de la Lune pendant la plage : nulle, faible, modérée ou forte."""
+    illum = sum(r["moon_phase"] for r in run) / len(run)
+    dist  = min(r["moon_dist"] for r in run)
+    up    = [r for r in run if r["moon_alt"] > 0]
+
+    if not up:
+        level, presence = "nulle", "Couchée pendant toute la fenêtre"
+    else:
+        if len(up) == len(run):
+            presence = f"Levée pendant toute la fenêtre (jusqu'à {max(r['moon_alt'] for r in up)}° de haut)"
+        elif up[0] is run[0]:
+            presence = f"Levée jusqu'à {hm(up[-1]['dt'])} UTC"
+        elif up[-1] is run[-1]:
+            presence = f"Levée à partir de {hm(up[0]['dt'])} UTC"
+        else:
+            presence = f"Levée de {hm(up[0]['dt'])} à {hm(up[-1]['dt'])} UTC"
+        if illum < 0.25:
+            level = "faible"
+        elif dist < 30 or (illum >= 0.75 and dist < 60):
+            level = "forte"
+        elif illum >= 0.5 or dist < 60:
+            level = "modérée"
+        else:
+            level = "faible"
+
+    if illum < 0.03:
+        emoji = "🌑"
+    elif illum > 0.97:
+        emoji = "🌕"
+    else:
+        emoji = ("🌒🌓🌔" if waxing else "🌘🌗🌖")[0 if illum < 0.35 else 1 if illum < 0.65 else 2]
+
+    return dict(illum=illum, dist=dist, level=level, presence=presence, emoji=emoji)
+
+
+def best_slot(run: list, need_min: float) -> list:
+    """
+    Plage de durée ≥ need_min la mieux placée : objet le plus haut possible,
+    en évitant les moments où la Lune est levée.
+    """
+    n = min(len(run), max(2, math.ceil(need_min / EPH_STEP_MIN) + 1))
+
+    def score(i):
+        return sum(r["alt"] - (25.0 * r["moon_phase"] if r["moon_alt"] > 0 else 0.0)
+                   for r in run[i:i + n])
+
+    i = max(range(len(run) - n + 1), key=score)
+    return run[i:i + n]
+
+
+def observing_plan(obj: dict, rows: list, now: datetime.datetime, cfg: dict):
+    """
+    Plan d'observation tiré des éphémérides MPC, ou None s'il n'y a aucune
+    ligne exploitable (service indisponible, objet jamais observable de nuit).
+    """
+    rows  = [r for r in rows if r["dt"] >= now - datetime.timedelta(minutes=EPH_STEP_MIN)]
+    night = [r for r in rows
+             if r["sun_alt"] < cfg["max_sun_alt"] and r["alt"] >= cfg["min_alt_obj"]]
+    if not night:
+        return None
+
+    runs = split_runs(night)
+    # Plage retenue pour les conseils : la première assez longue pour une session
+    run  = next((x for x in runs if span_min(x) >= cfg["min_session_min"]), runs[0])
+    ty   = tycho_advice(obj["mag"], run, cfg)
+
+    return dict(runs=runs, run=run, tycho=ty,
+                moon=moon_impact(run, waxing=rows[-1]["moon_phase"] >= rows[0]["moon_phase"]),
+                slot=best_slot(run, ty["session_min"]),
+                rate_start=run[0]["rate"], rate_end=run[-1]["rate"],
+                rate_max=max(r["rate"] for r in run),
+                pa=run[len(run) // 2]["pa"])
+
+
+def compass(pa: float) -> str:
+    """Direction du déplacement (P.A. compté du nord vers l'est)."""
+    return ("le nord", "le nord-est", "l'est", "le sud-est", "le sud", "le sud-ouest",
+            "l'ouest", "le nord-ouest")[int((pa % 360 + 22.5) // 45) % 8]
+
+
+def fmt_rate(rate: float) -> str:
+    return f"{rate:.2f}" if rate < 100 else f"{rate:.1f}"
+
+
+def eph_table(runs: list) -> str:
+    """Tableau d'éphémérides à largeur fixe (41 colonnes) pour un bloc de code."""
+    lines = ["UTC   RA (J2000) Dec       Alt \"/min   PA"]
+    last_date = None
+    for k, run in enumerate(runs):
+        for r in run:
+            d = r["dt"].date()
+            if d != last_date:
+                lines.append(f"── {d.isoformat()} ──")
+                last_date = d
+            elif r is run[0] and k:
+                lines.append("···")
+            lines.append(f"{hm(r['dt'])} {r['ra']:<10} {r['dec']:<9} {r['alt']:>2d}° "
+                         f"{fmt_rate(r['rate']):>5} {r['pa']:>3.0f}°")
+    return "\n".join(lines)
+
+
+def plan_texts(plan: dict, cfg: dict) -> dict:
+    """Phrases du plan d'observation, communes à la console et à Discord."""
+    ty, moon, slot = plan["tycho"], plan["moon"], plan["slot"]
+
+    if fmt_rate(plan["rate_start"]) == fmt_rate(plan["rate_end"]):
+        rate = f"{fmt_rate(plan['rate_start'])} \"/min"
+    else:
+        rate = f"{fmt_rate(plan['rate_start'])} → {fmt_rate(plan['rate_end'])} \"/min"
+    motion = (f"{rate}, P.A. {plan['pa']:.0f}° (vers {compass(plan['pa'])}), "
+              f"soit {plan['rate_max']:.1f}′ par heure")
+
+    moon_txt = (f"{moon['emoji']} Éclairée à {moon['illum'] * 100:.0f} %, "
+                f"à {moon['dist']}° de l'objet. {moon['presence']} : incidence {moon['level']}")
+
+    if ty["trail_limited"]:
+        sub = (f"pose unitaire {ty['sub']} s (l'objet parcourt "
+               f"{cfg['fwhm_arcsec']:g}\" en {ty['t_trail']:.0f} s)")
+    else:
+        sub = f"pose unitaire {ty['sub']} s (filé de {ty['sub'] / 60.0 * plan['rate_max']:.1f}\")"
+    poses = (f"{sub} ; {ty['n_sub']} pose{'s' if ty['n_sub'] > 1 else ''} par mesure "
+             f"({fmt_dur(ty['stack_min'])}) ; durée minimale {fmt_dur(ty['session_min'])} "
+             f"pour {cfg['n_measures']} mesures")
+
+    s, e = slot[0], slot[-1]
+    slot_txt = (f"{hm(s['dt'])} → {hm(e['dt'])} UTC, altitude {s['alt']}° → {e['alt']}°, "
+                f"Lune {'levée' if any(r['moon_alt'] > 0 for r in slot) else 'couchée'}")
+
+    return dict(rate=rate, motion=motion, moon=moon_txt, poses=poses, slot=slot_txt)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -321,10 +613,159 @@ def notify_macos(title: str, body: str, subtitle: str = "", sound: str = "Glass"
 # Notification Discord (webhook)
 # ═══════════════════════════════════════════════════════════════════════════
 
-def notify_discord(cfg: dict, objects_info: list, time_str: str) -> set:
+DISCORD_LIMITS = dict(title=256, description=4096, field_name=256,
+                      field_value=1024, fields=25, total=6000)
+
+
+def clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def discord_time(dt: datetime.datetime) -> str:
+    """Heure affichée par Discord dans le fuseau de chaque lecteur."""
+    return f"<t:{int(dt.replace(tzinfo=datetime.timezone.utc).timestamp())}:t>"
+
+
+def jd_to_datetime(jd: float) -> datetime.datetime:
+    return datetime.datetime(1970, 1, 1) + datetime.timedelta(days=jd - 2440587.5)
+
+
+def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False) -> list:
     """
-    Envoie un message embed Discord via webhook.
-    objects_info : objets complétés par evaluate()
+    Embeds Discord d'un objet (complété par evaluate(), et par observing_plan()
+    dans obj["plan"] si les éphémérides sont disponibles) : l'alerte, puis le
+    tableau d'éphémérides.
+    """
+    site  = str(cfg.get("obs_code", "")).strip() or "R85"
+    color = 0x00FF00 if obj["obs_now"] else 0xFFAA00   # vert / orange
+    emoji = "🟢" if obj["obs_now"] else "🟡"
+    plan  = obj.get("plan")
+
+    window = obj.get("window", "—")
+    if obj.get("windows"):
+        window += "\nHeure locale : " + " | ".join(
+            f"{discord_time(jd_to_datetime(s))} → {discord_time(jd_to_datetime(e))}"
+            for s, e in obj["windows"])
+
+    fields = [
+        # Bloc de code : un clic (ou un appui long sur mobile) copie la désignation
+        {"name": "Désignation temporaire", "value": f"```\n{obj['desig']}\n```", "inline": False},
+        {"name": "Score PCCP",    "value": f"{obj['score']}%",         "inline": True},
+        {"name": "Magnitude",     "value": f"{obj['mag']:.1f}",         "inline": True},
+        {"name": "Découverte",    "value": obj["disc"],                  "inline": True},
+        {"name": "Observations",  "value": f"{obj.get('nobs', '?')} (arc {obj.get('arc', '?')} j)", "inline": True},
+        {"name": "RA / Dec",
+         "value": f"RA {format_ra(obj['ra_h'])}  |  Dec {obj['dec_d']:+.2f}°",
+         "inline": False},
+        {"name": "Altitude (maintenant)",
+         "value": f"{obj['alt_now']:.1f}°  (max 24h : {obj['max_alt']:.1f}°)",
+         "inline": False},
+        {"name": "Fenêtre d'observation",
+         "value": window,
+         "inline": False},
+    ]
+
+    if plan:
+        ty, moon, slot = plan["tycho"], plan["moon"], plan["slot"]
+        txt = plan_texts(plan, cfg)
+
+        fields.append({"name": f"Déplacement vu de {site}", "inline": False,
+                       "value": (f"**{txt['rate']}** · P.A. **{plan['pa']:.0f}°** (vers {compass(plan['pa'])})\n"
+                                 f"Soit {plan['rate_max']:.1f}′ par heure")})
+
+        fields.append({"name": "Lune", "inline": False,
+                       "value": (f"{moon['emoji']} Éclairée à {moon['illum'] * 100:.0f} %, "
+                                 f"à {moon['dist']}° de l'objet\n"
+                                 f"{moon['presence']} → incidence **{moon['level']}**")})
+
+        if ty["trail_limited"]:
+            sub = (f"Pose unitaire : **{ty['sub']} s** max "
+                   f"(l'objet parcourt {cfg['fwhm_arcsec']:g}\" en {ty['t_trail']:.0f} s)")
+        else:
+            sub = (f"Pose unitaire : **{ty['sub']} s** "
+                   f"(filé de {ty['sub'] / 60.0 * plan['rate_max']:.1f}\" par pose)")
+        poses = [sub,
+                 f"Par mesure : **{ty['n_sub']} pose{'s' if ty['n_sub'] > 1 else ''}**, "
+                 f"soit {fmt_dur(ty['stack_min'])} empilées",
+                 f"Durée minimale : **{fmt_dur(ty['session_min'])}** ({cfg['n_measures']} mesures)"]
+        if ty["warning"]:
+            poses.append(f"⚠️ {ty['warning'][0].upper()}{ty['warning'][1:]}")
+        fields.append({"name": "Poses conseillées (Tycho)", "inline": False,
+                       "value": "\n".join(poses)})
+
+        s, e = slot[0], slot[-1]
+        fields.append({"name": f"Meilleur créneau ({fmt_dur(span_min(slot))})", "inline": False,
+                       "value": (f"**{hm(s['dt'])} → {hm(e['dt'])} UTC** "
+                                 f"({discord_time(s['dt'])} → {discord_time(e['dt'])} heure locale)\n"
+                                 f"Objet au plus haut : {s['alt']}° → {e['alt']}° · Lune "
+                                 f"{'levée' if any(r['moon_alt'] > 0 for r in slot) else 'couchée'}")})
+    elif cfg.get("ephemerides", True):
+        fields.append({"name": "Éphémérides", "inline": False,
+                       "value": "Indisponibles auprès du MPC pour l'instant — "
+                                f"voir la [page PCCP]({PCCP_PAGE})."})
+
+    for f in fields:
+        f["value"] = clip(f["value"], DISCORD_LIMITS["field_value"])
+
+    embeds = [{
+        "title":       clip(f"{'🧪 TEST — ' if test else ''}{emoji} {obj['desig']} — Nouvelle comète possible PCCP",
+                            DISCORD_LIMITS["title"]),
+        "description": (f"**Observable maintenant** depuis {site} !" if obj["obs_now"]
+                        else f"Observable ce soir depuis {site}"),
+        "color":       color,
+        "fields":      fields,
+        "footer":      {"text": f"PCCP Watch R85 — Antibes | {time_str}"},
+        "url":         PCCP_PAGE,
+    }]
+
+    if plan:
+        runs = plan["runs"]
+        table = eph_table(runs)
+        if len(table) > 3800:   # nuit très longue : une ligne par heure suffit
+            table = eph_table([[r for r in run if r["dt"].minute == 0] or run[:1] for run in runs])
+        embeds.append({
+            "title":       f"📋 Éphémérides {site} — {obj['desig']}",
+            "description": clip(f"Nuit, objet à plus de {cfg['min_alt_obj']:g}° · positions "
+                                f"topocentriques J2000, heures UTC\n```\n{table}\n```",
+                                DISCORD_LIMITS["description"]),
+            "color":       color,
+            "footer":      {"text": "Source : Minor Planet Center"},
+            "url":         f"{MPC_EPH_URL}?{eph_query(cfg, [obj['desig']])}",
+        })
+    return embeds
+
+
+def post_webhook(url: str, payload: dict, retry: bool = True) -> bool:
+    """Poste un message sur le webhook ; True si Discord l'a accepté."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            if r.status in (200, 204):
+                return True
+            print(f"[WARN] Discord webhook réponse inattendue : {r.status}", file=sys.stderr)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")[:300]
+        if e.code == 429 and retry:   # limite de débit : on attend, puis un seul nouvel essai
+            try:
+                wait = float(json.loads(body).get("retry_after", 1))
+            except Exception:
+                wait = 1.0
+            time.sleep(min(wait, 10.0) + 0.2)
+            return post_webhook(url, payload, retry=False)
+        print(f"[ERROR] Discord webhook : HTTP {e.code} {body}", file=sys.stderr)
+    except Exception as e:
+        print(f"[ERROR] Discord webhook : {e}", file=sys.stderr)
+    return False
+
+
+def notify_discord(cfg: dict, objects_info: list, time_str: str, test: bool = False) -> set:
+    """
+    Publie un message par objet (alerte + éphémérides) via le webhook.
     Renvoie les désignations effectivement publiées.
     """
     webhook_url = cfg.get("discord_webhook_url", "").strip()
@@ -333,62 +774,15 @@ def notify_discord(cfg: dict, objects_info: list, time_str: str) -> set:
         return set()
 
     mention = cfg.get("discord_mention", "")
-
-    # ── Construction des embeds (un par objet) ─────────────────────────
-    embeds = []
-    for obj in objects_info:
-        status_emoji = "🟢" if obj["obs_now"] else "🟡"
-        color = 0x00FF00 if obj["obs_now"] else 0xFFAA00   # vert / orange
-
-        fields = [
-            {"name": "Score PCCP",    "value": f"{obj['score']}%",         "inline": True},
-            {"name": "Magnitude",     "value": f"{obj['mag']:.1f}",         "inline": True},
-            {"name": "Découverte",    "value": obj["disc"],                  "inline": True},
-            {"name": "Observations",  "value": f"{obj.get('nobs', '?')} (arc {obj.get('arc', '?')} j)", "inline": True},
-            {"name": "RA / Dec",
-             "value": f"RA {format_ra(obj['ra_h'])}  |  Dec {obj['dec_d']:+.2f}°",
-             "inline": False},
-            {"name": "Altitude (maintenant)",
-             "value": f"{obj['alt_now']:.1f}°  (max 24h : {obj['max_alt']:.1f}°)",
-             "inline": False},
-            {"name": "Fenêtre d'observation",
-             "value": obj.get("window", "—"),
-             "inline": False},
-        ]
-
-        embeds.append({
-            "title":       f"{status_emoji} {obj['desig']} — Nouvelle comète possible PCCP",
-            "description": (f"**Observable maintenant** depuis R85 !" if obj["obs_now"]
-                            else f"Observable ce soir depuis R85"),
-            "color":       color,
-            "fields":      fields,
-            "footer":      {"text": f"PCCP Watch R85 — Antibes | {time_str}"},
-            "url":         PCCP_PAGE,
-        })
-
-    # Discord limite à 10 embeds par message
     sent = set()
-    for i in range(0, len(embeds), 10):
-        payload = {"embeds": embeds[i:i+10]}
-        if mention and i == 0:
+    for i, obj in enumerate(objects_info):
+        payload = {"embeds": build_embeds(obj, cfg, time_str, test)}
+        if mention and i == 0 and not test:
             payload["content"] = mention
-        data = json.dumps(payload).encode("utf-8")
-        try:
-            req = urllib.request.Request(
-                webhook_url,
-                data=data,
-                headers={"Content-Type": "application/json",
-                         "User-Agent": "CometWatch-R85/1.1"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=10) as r:
-                if r.status in (200, 204):
-                    sent |= {o["desig"] for o in objects_info[i:i+10]}
-                else:
-                    print(f"[WARN] Discord webhook réponse inattendue : {r.status}",
-                          file=sys.stderr)
-        except Exception as e:
-            print(f"[ERROR] Discord webhook : {e}", file=sys.stderr)
+        if i:
+            time.sleep(1)   # reste sous la limite de débit des webhooks
+        if post_webhook(webhook_url, payload):
+            sent.add(obj["desig"])
     return sent
 
 
@@ -415,7 +809,7 @@ def announce(cfg: dict, objs: list, time_str: str) -> set:
 # Main
 # ═══════════════════════════════════════════════════════════════════════════
 
-def object_lines(o: dict, is_new: bool) -> list:
+def object_lines(o: dict, is_new: bool, cfg: dict) -> list:
     """Bloc texte détaillé d'un objet pour le rapport console."""
     lines = [
         f"\n• Désignation : {o['desig']}"
@@ -432,7 +826,15 @@ def object_lines(o: dict, is_new: bool) -> list:
         lines.append(f"  🟢 OBSERVABLE MAINTENANT depuis R85 ! → {o['window']}")
     elif o["observable"]:
         lines.append(f"  🟡 Observable ce soir → {o['window']}")
-    else:
+    if o.get("plan"):
+        txt, warning = plan_texts(o["plan"], cfg), o["plan"]["tycho"]["warning"]
+        lines += [f"  Déplacement  : {txt['motion']}",
+                  f"  Lune         : {txt['moon']}",
+                  f"  Poses Tycho  : {txt['poses']}"]
+        if warning:
+            lines.append(f"  ⚠️  {warning}")
+        lines.append(f"  Meilleur créneau : {txt['slot']}")
+    if not o["observable"]:
         lines.append(f"  🔴 Non observable : {', '.join(o['reasons'])}"
                      " — sera annoncé s'il le devient")
     return lines
@@ -472,6 +874,13 @@ def main():
                 for o in objects if o["desig"] not in notified]
     to_alert = [o for o in pending if o["observable"]]
 
+    # Plan d'observation (éphémérides MPC) des objets à annoncer. Sans réponse
+    # du MPC, l'alerte part quand même, sans ce complément.
+    if to_alert and not first_run and cfg.get("ephemerides", True):
+        eph = fetch_ephemerides(cfg, [o["desig"] for o in to_alert])
+        for o in to_alert:
+            o["plan"] = observing_plan(o, eph.get(o["desig"], []), now, cfg)
+
     # ── Rapport texte ────────────────────────────────────────────────────
     lines = [
         f"🔭 PCCP Comet Watch R85 | {time_str}",
@@ -499,7 +908,7 @@ def main():
         if shown:
             lines += ["═" * 50, "🆕 NOUVEAUX OBJETS / DEVENUS OBSERVABLES", "═" * 50]
             for o in shown:
-                lines += object_lines(o, o["desig"] in new_desigs)
+                lines += object_lines(o, o["desig"] in new_desigs, cfg)
             lines += ["", f"🔗 {PCCP_PAGE}"]
         else:
             lines.append("✓ Aucun nouvel objet depuis la dernière vérification.")
@@ -525,5 +934,59 @@ def main():
     save_state(state)
 
 
+def render_embeds(embeds: list) -> str:
+    """Rendu texte d'un message Discord, pour l'aperçu en console."""
+    out = []
+    for e in embeds:
+        out += ["┌" + "─" * 60, f"│ {e['title']}", "│"]
+        out += [f"│ {l}" for l in e.get("description", "").splitlines()]
+        for f in e.get("fields", []):
+            out += ["│", f"│ ▸ {f['name']}"] + [f"│   {l}" for l in f["value"].splitlines()]
+        out += ["│", f"│ {e['footer']['text']}", "└" + "─" * 60]
+    size = sum(len(e["title"]) + len(e.get("description", "")) + len(e["footer"]["text"])
+               + sum(len(f["name"]) + len(f["value"]) for f in e.get("fields", []))
+               for e in embeds)
+    out.append(f"{size} caractères sur {DISCORD_LIMITS['total']} autorisés par message")
+    return "\n".join(out)
+
+
+def preview(desig: str, send: bool):
+    """
+    Affiche le message Discord qui serait publié pour un objet de la PCCP,
+    sans toucher à state.json. Avec send=True, le publie comme message de test.
+    """
+    cfg      = load_config()
+    now      = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    jd_now   = julian_day(now)
+    is_night = sun_alt(jd_now, cfg["obs_lat"], cfg["obs_lon"]) < cfg["max_sun_alt"]
+    time_str = now.strftime("%Y-%m-%d %H:%M UTC")
+
+    objects = {o["desig"]: o for o in fetch_pccp()}
+    if desig not in objects:
+        sys.exit(f"{desig} n'est pas sur la PCCP. Objets actuels : {', '.join(objects) or 'aucun'}")
+
+    o = evaluate(objects[desig], jd_now, is_night, cfg)
+    if cfg.get("ephemerides", True):
+        o["plan"] = observing_plan(o, fetch_ephemerides(cfg, [desig]).get(desig, []), now, cfg)
+    if not o["observable"]:
+        print(f"ℹ️  {desig} ne serait pas annoncé : {', '.join(o['reasons'])}\n")
+
+    print(render_embeds(build_embeds(o, cfg, time_str, test=True)))
+    if send:
+        ok = notify_discord(cfg, [o], time_str, test=True)
+        print("✅ Message de test publié sur Discord." if ok else "❌ Échec de l'envoi sur Discord.")
+
+
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Surveillance de la PCCP du MPC.")
+    parser.add_argument("--preview", metavar="DESIGNATION",
+                        help="affiche le message Discord d'un objet de la PCCP, sans rien publier")
+    parser.add_argument("--send", action="store_true",
+                        help="avec --preview : publie aussi ce message sur Discord, marqué TEST")
+    args = parser.parse_args()
+    if args.send and not args.preview:
+        parser.error("--send s'utilise avec --preview")
+    if args.preview:
+        preview(args.preview, args.send)
+    else:
+        main()

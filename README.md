@@ -5,6 +5,10 @@ et vous alerte (macOS et Discord) dès qu'un objet y devient observable depuis *
 Chaque objet n'est annoncé qu'une fois ; un objet pas encore observable, ou dont
 l'envoi a échoué, est réévalué à chaque passage.
 
+L'alerte Discord donne la désignation temporaire (copiable d'un clic), les éphémérides
+MPC de la nuit pour l'observatoire (pointage NINA), la vitesse et la direction du
+déplacement, l'incidence de la Lune, les poses conseillées pour Tycho et le meilleur créneau.
+
 ---
 
 ## Installation sur macOS
@@ -56,6 +60,12 @@ Vérifiez avec `crontab -l`.
 
 ```bash
 python3 ~/comet-watch/check_pccp.py
+
+# Aperçu du message Discord d'un objet de la PCCP, sans rien publier ni modifier
+python3 ~/comet-watch/check_pccp.py --preview C471271
+
+# Idem, et le publie sur Discord comme message marqué « TEST »
+python3 ~/comet-watch/check_pccp.py --preview C471271 --send
 ```
 
 ---
@@ -72,6 +82,11 @@ Copiez `config.example.json` en `config.json` (ignoré par git : il contient l'U
 | `obs_lat` / `obs_lon` | `43.60` / `7.07181` | Position de R85 (degrés N / E) |
 | `discord_enabled` / `discord_webhook_url` | `false` / — | Alertes Discord |
 | `macos_notify` | `true` | Notification macOS |
+| `ephemerides` / `obs_code` | `true` / `R85` | Éphémérides MPC jointes à l'alerte, pour ce code d'observatoire |
+| `fwhm_arcsec` | `3.0` | FWHM typique (") : filé maximal toléré par pose |
+| `max_sub_exposure_s` | `60` | Pose unitaire la plus longue (s) |
+| `ref_mag` / `ref_stack_min` | `21.0` / `180` | Magnitude mesurable avec ce temps de pose cumulé (min) |
+| `n_measures` / `min_session_min` | `3` / `30` | Mesures visées par nuit, durée de session plancher (min) |
 
 ---
 
