@@ -455,10 +455,44 @@ def moon_impact(run: list, waxing: bool) -> dict:
     return dict(illum=illum, dist=dist, level=level, presence=presence, emoji=emoji)
 
 
-def best_slot(run: list, need_min: float) -> list:
+def sexa(text: str) -> float:
+    """« 11 23 03.0 » ou « -03 50 12 » → valeur décimale."""
+    a, b, c = text.split()
+    value = abs(float(a)) + float(b) / 60.0 + float(c) / 3600.0
+    return -value if text.strip().startswith("-") else value
+
+
+def meridian_flip(run: list, windows: list, cfg: dict):
+    """
+    Passage de l'objet au méridien (angle horaire nul, culmination supérieure)
+    pendant la fenêtre d'observation : c'est le moment où une monture
+    équatoriale allemande doit se retourner. Renvoie {dt, alt} ou None.
+    """
+    lat, lon = cfg["obs_lat"], cfg["obs_lon"]
+    js, je = julian_day(run[0]["dt"]), julian_day(run[-1]["dt"])
+    for s, e in windows or []:
+        if s <= je and e >= js:   # fenêtre calculée au pas de 10 min, plus précise
+            js, je = s, e
+            break
+
+    row = run[len(run) // 2]
+    for _ in range(2):   # 2e tour avec la position de la ligne la plus proche du passage
+        ha = (gmst_deg(js) + lon - sexa(row["ra"]) * 15.0 + 180.0) % 360.0 - 180.0
+        jt = js + ((-ha) % 360.0) / 360.98564736629
+        row = min(run, key=lambda r: abs(julian_day(r["dt"]) - jt))
+    if jt > je:
+        return None
+
+    dt = jd_to_datetime(jt) + datetime.timedelta(seconds=30)
+    return dict(dt=dt.replace(second=0, microsecond=0),
+                alt=altitude(sexa(row["ra"]), sexa(row["dec"]), jt, lat, lon))
+
+
+def best_slot(run: list, need_min: float, flip_dt=None) -> list:
     """
     Plage de durée ≥ need_min la mieux placée : objet le plus haut possible,
-    en évitant les moments où la Lune est levée.
+    en évitant les moments où la Lune est levée et, si c'est faisable, sans
+    retournement au méridien au milieu de la série.
     """
     n = min(len(run), max(2, math.ceil(need_min / EPH_STEP_MIN) + 1))
 
@@ -466,7 +500,12 @@ def best_slot(run: list, need_min: float) -> list:
         return sum(r["alt"] - (25.0 * r["moon_phase"] if r["moon_alt"] > 0 else 0.0)
                    for r in run[i:i + n])
 
-    i = max(range(len(run) - n + 1), key=score)
+    starts = range(len(run) - n + 1)
+    if flip_dt:
+        one_side = [i for i in starts
+                    if not run[i]["dt"] < flip_dt < run[i + n - 1]["dt"]]
+        starts = one_side or starts
+    i = max(starts, key=score)
     return run[i:i + n]
 
 
@@ -485,10 +524,11 @@ def observing_plan(obj: dict, rows: list, now: datetime.datetime, cfg: dict):
     # Plage retenue pour les conseils : la première assez longue pour une session
     run  = next((x for x in runs if span_min(x) >= cfg["min_session_min"]), runs[0])
     ty   = tycho_advice(obj["mag"], run, cfg)
+    flip = meridian_flip(run, obj.get("windows"), cfg)
+    slot = best_slot(run, ty["session_min"], flip and flip["dt"])
 
-    return dict(runs=runs, run=run, tycho=ty,
+    return dict(runs=runs, run=run, tycho=ty, flip=flip, slot=slot,
                 moon=moon_impact(run, waxing=rows[-1]["moon_phase"] >= rows[0]["moon_phase"]),
-                slot=best_slot(run, ty["session_min"]),
                 rate_start=run[0]["rate"], rate_end=run[-1]["rate"],
                 rate_max=max(r["rate"] for r in run),
                 pa=run[len(run) // 2]["pa"])
@@ -504,8 +544,13 @@ def fmt_rate(rate: float) -> str:
     return f"{rate:.2f}" if rate < 100 else f"{rate:.1f}"
 
 
-def eph_table(runs: list) -> str:
-    """Tableau d'éphémérides à largeur fixe (41 colonnes) pour un bloc de code."""
+def eph_table(runs: list, flip=None) -> str:
+    """
+    Tableau d'éphémérides à largeur fixe (41 colonnes) pour un bloc de code,
+    avec un repère à l'heure du retournement au méridien s'il y en a un.
+    """
+    step   = datetime.timedelta(minutes=EPH_STEP_MIN)
+    marker = flip and f"{hm(flip['dt'])} ↔ méridien (retournement)"
     lines = ["UTC   RA (J2000) Dec       Alt \"/min   PA"]
     last_date = None
     for k, run in enumerate(runs):
@@ -516,8 +561,14 @@ def eph_table(runs: list) -> str:
                 last_date = d
             elif r is run[0] and k:
                 lines.append("···")
+            if marker and r["dt"] - step <= flip["dt"] < r["dt"]:
+                lines.append(marker)
+                marker = None
             lines.append(f"{hm(r['dt'])} {r['ra']:<10} {r['dec']:<9} {r['alt']:>2d}° "
                          f"{fmt_rate(r['rate']):>5} {r['pa']:>3.0f}°")
+        if marker and run[-1]["dt"] <= flip["dt"] <= run[-1]["dt"] + step:
+            lines.append(marker)
+            marker = None
     return "\n".join(lines)
 
 
@@ -548,7 +599,18 @@ def plan_texts(plan: dict, cfg: dict) -> dict:
     slot_txt = (f"{hm(s['dt'])} → {hm(e['dt'])} UTC, altitude {s['alt']}° → {e['alt']}°, "
                 f"Lune {'levée' if any(r['moon_alt'] > 0 for r in slot) else 'couchée'}")
 
-    return dict(rate=rate, motion=motion, moon=moon_txt, poses=poses, slot=slot_txt)
+    flip, flip_txt, flip_note = plan["flip"], None, None
+    if flip:
+        flip_txt = f"{hm(flip['dt'])} UTC, objet à {flip['alt']:.0f}° de haut"
+        if s["dt"] < flip["dt"] < e["dt"]:
+            flip_note = "⚠️ Tombe pendant le meilleur créneau"
+        elif e["dt"] <= flip["dt"]:
+            flip_note = "Le meilleur créneau se termine avant"
+        else:
+            flip_note = "Le meilleur créneau commence après"
+
+    return dict(rate=rate, motion=motion, moon=moon_txt, poses=poses, slot=slot_txt,
+                flip=flip_txt, flip_note=flip_note)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -699,6 +761,12 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False) -> lis
                                  f"({discord_time(s['dt'])} → {discord_time(e['dt'])} heure locale)\n"
                                  f"Objet au plus haut : {s['alt']}° → {e['alt']}° · Lune "
                                  f"{'levée' if any(r['moon_alt'] > 0 for r in slot) else 'couchée'}")})
+
+        flip = plan["flip"]
+        if flip:
+            fields.append({"name": "Retournement au méridien", "inline": False,
+                           "value": (f"**{hm(flip['dt'])} UTC** ({discord_time(flip['dt'])} heure locale)"
+                                     f" · objet à {flip['alt']:.0f}° de haut\n{txt['flip_note']}")})
     elif cfg.get("ephemerides", True):
         fields.append({"name": "Éphémérides", "inline": False,
                        "value": "Indisponibles auprès du MPC pour l'instant — "
@@ -720,7 +788,7 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False) -> lis
 
     if plan:
         runs = plan["runs"]
-        table = eph_table(runs)
+        table = eph_table(runs, plan["flip"])
         if len(table) > 3800:   # nuit très longue : une ligne par heure suffit
             table = eph_table([[r for r in run if r["dt"].minute == 0] or run[:1] for run in runs])
         embeds.append({
@@ -834,6 +902,8 @@ def object_lines(o: dict, is_new: bool, cfg: dict) -> list:
         if warning:
             lines.append(f"  ⚠️  {warning}")
         lines.append(f"  Meilleur créneau : {txt['slot']}")
+        if txt["flip"]:
+            lines.append(f"  Méridien     : retournement à {txt['flip']}")
     if not o["observable"]:
         lines.append(f"  🔴 Non observable : {', '.join(o['reasons'])}"
                      " — sera annoncé s'il le devient")

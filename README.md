@@ -7,7 +7,8 @@ l'envoi a échoué, est réévalué à chaque passage.
 
 L'alerte Discord donne la désignation temporaire (copiable d'un clic), les éphémérides
 MPC de la nuit pour l'observatoire (pointage NINA), la vitesse et la direction du
-déplacement, l'incidence de la Lune, les poses conseillées pour Tycho et le meilleur créneau.
+déplacement, l'incidence de la Lune, les poses conseillées pour Tycho, le meilleur créneau
+et l'heure du retournement au méridien s'il tombe pendant la fenêtre.
 
 ---
 

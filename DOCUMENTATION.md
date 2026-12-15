@@ -223,6 +223,8 @@ Chaque objet fait l'objet d'un message à deux embeds.
   minimale de session, avec un avertissement si la fenêtre est trop courte
 - **Meilleur créneau** : la plage de cette durée où l'objet est le plus haut, en évitant
   la Lune si possible
+- **Retournement au méridien** : heure du passage au méridien, affichée seulement s'il
+  tombe pendant la fenêtre d'observation, et repérée aussi dans le tableau d'éphémérides
 
 **2. Les éphémérides** : positions topocentriques J2000 au pas de 30 min, pour les
 heures où il fait nuit et où l'objet dépasse `min_alt_obj`, avec altitude, vitesse et
@@ -242,7 +244,8 @@ MPC pour le code `obs_code`.
 | Poses par mesure | `ref_stack_min` minutes cumulées pour `ref_mag`, multiplié par `10^(0,8 × Δmag)` (fond de ciel dominant : 1 magnitude de plus demande 6,3 fois plus de temps) |
 | Durée minimale | `n_measures` mesures, avec un plancher de `min_session_min` |
 | Incidence de la Lune | Nulle si elle est couchée pendant toute la fenêtre ; sinon faible sous 25 % d'éclairement ; forte à moins de 30° de l'objet, ou à moins de 60° au-delà de 75 % ; modérée au-delà de 50 % ou à moins de 60° ; faible dans les autres cas |
-| Meilleur créneau | Plage de la durée minimale maximisant l'altitude, pénalisée quand la Lune est levée |
+| Meilleur créneau | Plage de la durée minimale maximisant l'altitude, pénalisée quand la Lune est levée, et placée d'un seul côté du méridien quand c'est possible |
+| Retournement au méridien | Instant où l'angle horaire de l'objet s'annule (culmination supérieure), calculé avec la position des éphémérides et `obs_lon` |
 
 Ces règles sont indicatives : ajustez `ref_stack_min` d'après vos résultats réels.
 
