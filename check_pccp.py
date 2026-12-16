@@ -777,7 +777,7 @@ def eph_table(runs: list, flip=None) -> str:
         for r in run:
             d = r["dt"].date()
             if d != last_date:
-                lines.append(f"── {d:%d-%m-%Y} ──")
+                lines.append(f"── {d:%d/%m/%Y} ──")
                 last_date = d
             elif r is run[0] and k:
                 lines.append("···")
@@ -933,19 +933,19 @@ def clip(text: str, limit: int) -> str:
 
 
 def fr_dates(text: str) -> str:
-    """Dates AAAA-MM-JJ d'un texte → JJ-MM-AAAA, pour l'affichage."""
-    return re.sub(r"\b(\d{4})-(\d{2})-(\d{2})\b", r"\3-\2-\1", text)
+    """Dates AAAA-MM-JJ d'un texte → JJ/MM/AAAA, pour l'affichage."""
+    return re.sub(r"\b(\d{4})-(\d{2})-(\d{2})\b", r"\3/\2/\1", text)
 
 
 def fr_discovery(disc: str) -> str:
     """
     Date de découverte de la PCCP (« 2026-12-15.5 », jour décimal UTC)
-    → « 15-12-2026 ≈ 12 h UTC ».
+    → « 15/12/2026 ≈ 12 h UTC ».
     """
     m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})(\.\d+)?", disc.strip())
     if not m:
         return disc
-    text = f"{int(m.group(3)):02d}-{int(m.group(2)):02d}-{m.group(1)}"
+    text = f"{int(m.group(3)):02d}/{int(m.group(2)):02d}/{m.group(1)}"
     if m.group(4):
         text += f" ≈ {min(round(float(m.group(4)) * 24), 23)} h UTC"
     return text
@@ -985,7 +985,7 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False,
             start = (jd_to_datetime(obj["windows"][0][0]) if obj.get("windows")
                      else plan["run"][0]["dt"])
             description = (f"Tenu à jour · prochaine fenêtre depuis {site} : "
-                           f"{start:%d-%m-%Y %H:%M} UTC")
+                           f"{start:%d/%m/%Y %H:%M} UTC")
         else:
             description = (f"Tenu à jour · aucune fenêtre de nuit depuis {site} "
                            "dans les éphémérides du MPC")

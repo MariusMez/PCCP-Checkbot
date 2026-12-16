@@ -218,8 +218,8 @@ Chaque objet fait l'objet d'un message à deux embeds.
   mobile) la copie
 - Score PCCP, magnitude, RA/Dec, altitude, fenêtre d'observation (UTC et heure locale
   de chaque lecteur)
-- Dates au format JJ-MM-AAAA ; la découverte, donnée en jour décimal par le MPC, est
-  affichée avec son heure approchée (« 15-12-2026 ≈ 12 h UTC »)
+- Dates au format JJ/MM/AAAA ; la découverte, donnée en jour décimal par le MPC, est
+  affichée avec son heure approchée (« 15/12/2026 ≈ 12 h UTC »)
 - **Observations** : nombre et arc, avec un lien vers la page du MPC qui liste
   l'astrométrie de l'objet (format 80 colonnes). Le lien est retiré quand l'objet quitte
   la PCCP, le MPC ne servant plus cette page
@@ -258,7 +258,7 @@ l'objet reste sur la PCCP :
 - Pendant la nuit, le message continue de décrire la nuit entière ; il passe à la nuit
   suivante quand le MPC la couvre en totalité, quelques heures après l'aube.
 - La **position** d'un message suivi est celle de la PCCP, avec l'heure de son relevé
-  (« RA / Dec (le 16-12-2026 à 22:03 UTC) »). La PCCP donne la position courante, qui
+  (« RA / Dec (le 16/12/2026 à 22:03 UTC) »). La PCCP donne la position courante, qui
   suit l'objet ; pour ne pas modifier le message à chaque passage, elle n'est relevée
   qu'au **crépuscule** (coucher du Soleil), puis **à chaque heure ronde de la nuit**
   jusqu'au lever du Soleil, puis **à midi** (heure locale de la machine). La fenêtre
