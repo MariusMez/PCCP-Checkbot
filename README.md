@@ -74,6 +74,9 @@ python3 ~/comet-watch/check_pccp.py --preview C471271 --send
 
 # Aperçu de la version « suivi », telle qu'un message tenu à jour
 python3 ~/comet-watch/check_pccp.py --preview C471271 --update
+
+# Publie le message de suivi d'un objet de la PCCP, qui sera ensuite tenu à jour
+python3 ~/comet-watch/check_pccp.py --track C471271
 ```
 
 ---

@@ -259,7 +259,9 @@ l'objet reste sur la PCCP :
   jamais ce retrait.
 
 À savoir : une modification ne notifie personne et le message reste à sa place dans le
-salon. Les messages publiés avant l'activation du suivi ne sont pas concernés. Si un
+salon. Les messages publiés avant l'activation du suivi ne sont pas concernés : pour un
+objet déjà annoncé, `check_pccp.py --track DESIGNATION` publie un nouveau message de
+suivi, qui sera tenu à jour comme les autres. Si un
 message suivi est supprimé dans Discord, le script arrête simplement de le suivre.
 
 ### Règles de calcul des conseils
@@ -424,6 +426,9 @@ python3 ~/comet-watch/check_pccp.py --preview C471271 --send
 
 # Aperçu de la version « suivi », telle qu'un message tenu à jour
 python3 ~/comet-watch/check_pccp.py --preview C471271 --update
+
+# Publie le message de suivi d'un objet de la PCCP et l'inscrit au suivi
+python3 ~/comet-watch/check_pccp.py --track C471271
 
 # Réinitialiser l'état (simule un premier lancement : liste affichée, sans alerte)
 rm ~/comet-watch/state.json && python3 ~/comet-watch/check_pccp.py

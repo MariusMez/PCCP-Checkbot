@@ -1363,8 +1363,62 @@ def preview(desig: str, send: bool, tracking: bool = False):
         print("✅ Message de test publié sur Discord." if ok else "❌ Échec de l'envoi sur Discord.")
 
 
+def track(desig: str):
+    """
+    Publie le message de suivi d'un objet présent sur la PCCP et l'inscrit au
+    suivi : il sera ensuite tenu à jour comme les alertes publiées par le
+    script. Sert pour un objet annoncé avant la mise en place du suivi.
+    """
+    cfg = load_config()
+    if not tracking_enabled(cfg):
+        sys.exit("Le suivi demande discord_enabled, discord_update et discord_webhook_url dans config.json.")
+
+    lock = None
+    for _ in range(30):   # un passage normal peut être en cours : on attend son tour
+        lock = acquire_lock()
+        if lock:
+            break
+        time.sleep(2)
+    if lock is None:
+        sys.exit("Un passage est en cours depuis trop longtemps : réessayez dans un instant.")
+    try:
+        now      = utc_now()
+        time_str = now.strftime("%Y-%m-%d %H:%M UTC")
+        objects  = {o["desig"]: o for o in fetch_pccp() or []}
+        if desig not in objects:
+            sys.exit(f"{desig} n'est pas sur la PCCP. Objets actuels : {', '.join(objects) or 'aucun'}")
+        state = load_state()
+        if desig in state["messages"]:
+            sys.exit(f"{desig} est déjà suivi : son message Discord est tenu à jour.")
+        eph = fetch_ephemerides(cfg, [desig])
+        if eph is None or desig not in eph:
+            sys.exit("Éphémérides MPC indisponibles pour l'instant : réessayez plus tard.")
+
+        view   = tracking_view(objects[desig], eph[desig], None, now, cfg)
+        embeds = build_embeds(view, cfg, time_str, tracking=True)
+        status, message_id = post_webhook(cfg["discord_webhook_url"].strip(), {"embeds": embeds})
+        if status != "ok" or not message_id:
+            sys.exit("❌ Échec de la publication sur Discord : rien n'a été enregistré.")
+
+        state["messages"][desig] = {
+            "id":     message_id,
+            "embeds": comparable(embeds),
+            "run":    dump_rows(view["plan"]["run"]) if view["plan"] else [],
+        }
+        # Un objet suivi est un objet annoncé : pas de seconde alerte au passage suivant
+        state["seen"]     = sorted(set(state["seen"]) | {desig})
+        state["notified"] = sorted(set(state["notified"]) | {desig})
+        save_state(state)
+        print(render_embeds(embeds))
+        print(f"✅ {desig} : message publié sur Discord et inscrit au suivi.")
+    finally:
+        lock.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Surveillance de la PCCP du MPC.")
+    parser.add_argument("--track", metavar="DESIGNATION",
+                        help="publie le message de suivi d'un objet de la PCCP et le tient ensuite à jour")
     parser.add_argument("--preview", metavar="DESIGNATION",
                         help="affiche le message Discord d'un objet de la PCCP, sans rien publier")
     parser.add_argument("--update", action="store_true",
@@ -1374,7 +1428,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if (args.send or args.update) and not args.preview:
         parser.error("--send et --update s'utilisent avec --preview")
-    if args.preview:
+    if args.track and args.preview:
+        parser.error("--track et --preview ne se combinent pas")
+    if args.track:
+        track(args.track)
+    elif args.preview:
         preview(args.preview, args.send, args.update)
     else:
         main()
