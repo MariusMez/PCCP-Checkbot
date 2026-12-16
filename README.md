@@ -92,7 +92,7 @@ Copiez `config.example.json` en `config.json` (ignoré par git : il contient l'U
 | `max_sun_alt` | `-12.0` | Seuil nuit (-12 nautique, -18 astronomique) |
 | `obs_lat` / `obs_lon` | `43.60` / `7.07181` | Position de R85 (degrés N / E) |
 | `discord_enabled` / `discord_webhook_url` | `false` / — | Alertes Discord |
-| `discord_update` | `true` | Tenir à jour les messages Discord déjà publiés |
+| `discord_update` | `true` | Tenir à jour les messages Discord déjà publiés (demande `ephemerides`) |
 | `macos_notify` | `true` | Notification macOS |
 | `ephemerides` / `obs_code` | `true` / `R85` | Éphémérides MPC jointes à l'alerte, pour ce code d'observatoire |
 | `fwhm_arcsec` / `max_trail_fwhm` | `3.0` / `0.5` | FWHM typique ("), et filé maximal toléré par pose en FWHM |

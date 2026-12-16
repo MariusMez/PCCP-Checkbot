@@ -173,12 +173,14 @@ def sun_alt(jd: float, lat: float, lon: float) -> float:
 
 def night_windows(ra_h: float, dec_d: float, jd0: float,
                   lat: float, lon: float,
-                  min_alt: float, max_sun: float) -> list:
+                  min_alt: float, max_sun: float, true_start: bool = False) -> list:
     """
     Créneaux (début, fin) en jours juliens, dans les 25 prochaines heures,
     où il fait nuit ET où l'objet est au-dessus de min_alt (2 au maximum).
     Recherche par pas de 10 min, puis bornes affinées à la minute : la première
     et la dernière minute où les deux conditions sont remplies.
+    Une fenêtre déjà ouverte à jd0 commence à jd0 ; avec true_start, à son
+    vrai début, cherché en arrière (24 h au plus).
     """
     minute = 1 / 1440.0
 
@@ -197,7 +199,15 @@ def night_windows(ra_h: float, dec_d: float, jd0: float,
         jd = jd0 + step / 1440.0
         good = ok(jd)
         if good and not in_w:
-            in_w, w_start = True, (jd if prev is None else flip(prev, jd, True))
+            in_w, w_start = True, jd
+            if prev is not None:
+                w_start = flip(prev, jd, True)
+            elif true_start:
+                for _ in range(144):
+                    if not ok(w_start - 10 * minute):
+                        w_start = flip(w_start - 10 * minute, w_start, True)
+                        break
+                    w_start -= 10 * minute
         elif not good and in_w:
             in_w = False
             windows.append((w_start, flip(prev, jd, False) - minute))
@@ -328,7 +338,8 @@ def fetch_pccp():
 # de pose (Tycho).
 
 EPH_STEP_MIN = 30
-EMPTY_GRACE_MIN = 60   # PCCP vide depuis ce délai : ses objets sont tenus pour retirés
+REMOVED_GRACE_MIN = 60   # objet absent de la PCCP depuis ce délai : tenu pour retiré
+DISCORD_UNKNOWN_MESSAGE = 10008   # code d'erreur Discord : le message n'existe plus
 
 
 def eph_query(cfg: dict, desigs: list) -> str:
@@ -634,7 +645,8 @@ def tracking_view(obj: dict, rows: list, cached_run: list,
 
     js, je = julian_day(run[0]["dt"]), julian_day(run[-1]["dt"])
     wins = night_windows(obj["ra_h"], obj["dec_d"], js - EPH_STEP_MIN / 1440.0,
-                         cfg["obs_lat"], cfg["obs_lon"], cfg["min_alt_obj"], cfg["max_sun_alt"])
+                         cfg["obs_lat"], cfg["obs_lon"], cfg["min_alt_obj"], cfg["max_sun_alt"],
+                         true_start=True)
     wins = [w for w in wins if w[0] <= je and w[1] >= js][:1]
     o["windows"] = wins
     o["window"]  = (format_windows(wins) if wins
@@ -746,7 +758,6 @@ def plan_texts(plan: dict, cfg: dict) -> dict:
 #   seen       : désignations présentes sur la PCCP au passage précédent
 #   notified   : désignations déjà annoncées (et toujours sur la PCCP)
 #   last_check : date du dernier passage (None = premier lancement)
-#   empty_since: début de la période où la PCCP est vide (absent sinon)
 #   messages   : messages Discord tenus à jour, par désignation :
 #                id (identifiant Discord), embeds (dernier contenu publié,
 #                sans l'heure), run (lignes d'éphéméride de la nuit affichée)
@@ -1060,7 +1071,12 @@ def post_webhook(url: str, payload: dict, message_id: str = None, retry: bool = 
                     return "ok", message_id   # accepté, mais sans identifiant en retour
             print(f"[WARN] Discord webhook réponse inattendue : {r.status}", file=sys.stderr)
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")[:300]
+        body = e.read().decode("utf-8", errors="replace")
+        try:
+            api_code = json.loads(body).get("code")
+        except Exception:
+            api_code = None
+        body = body[:300]
         if e.code == 429 and retry:   # limite de débit : on attend, puis un seul nouvel essai
             try:
                 wait = float(json.loads(body).get("retry_after", 1))
@@ -1068,7 +1084,10 @@ def post_webhook(url: str, payload: dict, message_id: str = None, retry: bool = 
                 wait = 1.0
             time.sleep(min(wait, 10.0) + 0.2)
             return post_webhook(url, payload, message_id, retry=False)
-        if e.code == 404 and message_id:
+        # 404 : seul « Unknown Message » dit que le message a été supprimé. Un
+        # webhook inconnu (adresse erronée ou révoquée) répond aussi 404 : c'est
+        # alors une erreur, et le suivi est conservé.
+        if e.code == 404 and message_id and api_code == DISCORD_UNKNOWN_MESSAGE:
             return "gone", message_id
         print(f"[ERROR] Discord webhook : HTTP {e.code} {body}", file=sys.stderr)
     except Exception as e:
@@ -1101,9 +1120,18 @@ def notify_discord(cfg: dict, objects_info: list, time_str: str, test: bool = Fa
     return sent
 
 
+def minutes_since(stamp: str, now: datetime.datetime) -> float:
+    """Minutes écoulées depuis un horodatage de state.json (0 s'il est illisible)."""
+    try:
+        return (now - datetime.datetime.strptime(stamp, "%Y-%m-%d %H:%M UTC")).total_seconds() / 60
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def tracking_enabled(cfg: dict) -> bool:
+    """Le suivi repose sur les éphémérides du MPC : sans elles, pas de suivi."""
     return bool(cfg.get("discord_enabled", False) and cfg.get("discord_update", True)
-                and cfg.get("discord_webhook_url", "").strip())
+                and cfg.get("ephemerides", True) and cfg.get("discord_webhook_url", "").strip())
 
 
 def update_tracked(cfg: dict, messages: dict, by_desig: dict, eph,
@@ -1113,8 +1141,10 @@ def update_tracked(cfg: dict, messages: dict, by_desig: dict, eph,
     state["messages"], modifiée sur place) :
       - objet toujours sur la PCCP : le message est modifié si son contenu
         (hors heure de mise à jour) a changé ;
-      - objet sorti de la PCCP : dernier état « Retiré de la PCCP », puis fin
-        du suivi.
+      - objet absent de la PCCP depuis REMOVED_GRACE_MIN minutes : dernier
+        état « Retiré de la PCCP », puis fin du suivi. Avant ce délai rien ne
+        bouge : une page incomplète ou vide servie par erreur, ou un objet
+        retiré puis remis, ne doit ni marquer le message ni refaire une alerte.
     Renvoie les lignes à afficher dans le rapport.
     """
     url, report, posted = cfg["discord_webhook_url"].strip(), [], False
@@ -1123,12 +1153,17 @@ def update_tracked(cfg: dict, messages: dict, by_desig: dict, eph,
             continue
         entry = messages[desig]
         gone  = desig not in by_desig
+        if gone:
+            if minutes_since(entry.setdefault("missing_since", time_str), now) < REMOVED_GRACE_MIN:
+                continue   # absence trop récente pour conclure
+        else:
+            entry.pop("missing_since", None)
         try:
             if gone:
                 embeds = removed_embeds(desig, entry["embeds"], time_str)
             else:
-                if eph is None or desig not in eph:
-                    continue   # pas de réponse du MPC pour cet objet : on réessaiera
+                if not (eph or {}).get(desig):
+                    continue   # pas d'éphémérides du MPC pour cet objet : on réessaiera
                 view = tracking_view(by_desig[desig], eph[desig], load_rows(entry.get("run")), now, cfg)
                 if view["partial"]:
                     continue   # la nuit suivante n'est pas encore complète côté MPC
@@ -1254,19 +1289,22 @@ def check():
         # PCCP vide : on note seulement le passage. Ainsi un premier lancement
         # sur une PCCP vide compte, et les objets suivants seront bien annoncés.
         print(f"[{time_str}] La PCCP est vide.")
-        since = state.setdefault("empty_since", time_str)
+        state.pop("empty_since", None)   # ancien champ, remplacé par missing_since
         state["last_check"] = time_str
         save_state(state)
-        # Une page vide servie par erreur ne doit pas marquer tous les messages
-        # « Retiré » : on attend qu'elle le reste EMPTY_GRACE_MIN minutes.
-        try:
-            empty_min = (now - datetime.datetime.strptime(since, "%Y-%m-%d %H:%M UTC")).total_seconds() / 60
-        except ValueError:
-            empty_min = 0
-        if state["messages"] and tracking_enabled(cfg) and empty_min >= EMPTY_GRACE_MIN:
-            for line in update_tracked(cfg, state["messages"], {}, {}, now, time_str):
-                print(line)
-            save_state(state)
+        # Les messages suivis passent à « Retiré » après le délai de grâce ; leurs
+        # objets sont alors oubliés, pour être réannoncés s'ils reviennent.
+        messages = state["messages"]
+        if messages and tracking_enabled(cfg):
+            before = set(messages)
+            try:
+                for line in update_tracked(cfg, messages, {}, {}, now, time_str):
+                    print(line)
+            finally:
+                dropped = before - set(messages)
+                state["seen"]     = [d for d in state["seen"] if d not in dropped]
+                state["notified"] = [d for d in state["notified"] if d not in dropped]
+                save_state(state)
         return
     state.pop("empty_since", None)
 
@@ -1274,7 +1312,10 @@ def check():
     first_run  = state["last_check"] is None
     current    = {o["desig"] for o in objects}
     new_desigs = current - set(state["seen"])
-    notified   = set(state["notified"]) & current   # oublie les objets sortis de la PCCP
+    # Un objet sorti de la PCCP est oublié, sauf si son message est encore suivi :
+    # absent depuis peu, il n'est pas réannoncé s'il revient.
+    in_grace   = (set(state["messages"]) - current) if tracking_enabled(cfg) else set()
+    notified   = set(state["notified"]) & (current | in_grace)
 
     # Tout objet pas encore annoncé est réévalué : nouveau, resté non
     # observable jusqu'ici, ou dont l'envoi a échoué au passage précédent.
@@ -1353,7 +1394,7 @@ def check():
     # « notified » que s'il a réellement été annoncé. Il l'est aussitôt, avant
     # le suivi : un passage interrompu pendant les mises à jour ne doit pas
     # faire republier l'alerte au passage suivant.
-    state["seen"]       = sorted(current)
+    state["seen"]       = sorted(current | (set(state["seen"]) & in_grace))
     state["notified"]   = sorted(notified)
     state["last_check"] = time_str
     save_state(state)
@@ -1423,7 +1464,7 @@ def track(desig: str):
     """
     cfg = load_config()
     if not tracking_enabled(cfg):
-        sys.exit("Le suivi demande discord_enabled, discord_update et discord_webhook_url dans config.json.")
+        sys.exit("Le suivi demande discord_enabled, discord_update, ephemerides et discord_webhook_url dans config.json.")
 
     lock = None
     for _ in range(30):   # un passage normal peut être en cours : on attend son tour

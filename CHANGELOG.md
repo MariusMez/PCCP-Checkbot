@@ -9,8 +9,9 @@ Les changements notables de PCCP Comet Watch, du plus récent au plus ancien.
   tant qu'un objet reste sur la PCCP, son message est modifié pour décrire la nuit à
   venir (éphémérides, fenêtre, déplacement, Lune, poses, meilleur créneau, méridien).
   Il n'est modifié que si son contenu change. Quand l'objet quitte la PCCP, le message
-  passe à « Retiré de la PCCP » ; si toute la PCCP se vide, après une heure. Réglage
-  `discord_update`.
+  passe à « Retiré de la PCCP » après une heure d'absence : un objet qui disparaît
+  brièvement puis revient garde son message et n'est pas annoncé deux fois. Réglage
+  `discord_update` (demande `ephemerides`).
 - `--preview DESIGNATION --update` : aperçu de la version « suivi » d'un message.
 - `--track DESIGNATION` : publie le message de suivi d'un objet déjà sur la PCCP et le
   tient ensuite à jour (pour les objets annoncés avant la mise en place du suivi).

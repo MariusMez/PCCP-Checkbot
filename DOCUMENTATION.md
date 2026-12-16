@@ -257,17 +257,21 @@ l'objet reste sur la PCCP :
   l'altitude instantanée disparaît, et le pied indique « Mis à jour le … ».
 - Pendant la nuit, le message continue de décrire la nuit entière ; il passe à la nuit
   suivante quand le MPC la couvre en totalité, quelques heures après l'aube.
-- Quand l'objet quitte la PCCP, le message passe une dernière fois à **« Retiré de la
-  PCCP »** (bandeau gris, sans éphémérides), puis le suivi s'arrête. Si c'est toute la
-  PCCP qui se vide, le script attend qu'elle le reste une heure avant de le faire, pour
-  ne pas se fier à une page vide servie par erreur ; une PCCP injoignable ne déclenche
-  jamais ce retrait.
+- Quand l'objet est absent de la PCCP depuis **une heure**, le message passe une
+  dernière fois à **« Retiré de la PCCP »** (bandeau gris, sans éphémérides), puis le
+  suivi s'arrête. Ce délai évite de se fier à une page incomplète ou vide servie par
+  erreur : un objet qui disparaît brièvement puis revient garde son message et n'est
+  pas annoncé une seconde fois. Une PCCP injoignable ne déclenche jamais ce retrait.
+  Un objet qui revient après son retrait est annoncé de nouveau.
 
 À savoir : une modification ne notifie personne et le message reste à sa place dans le
 salon. Les messages publiés avant l'activation du suivi ne sont pas concernés : pour un
 objet déjà annoncé, `check_pccp.py --track DESIGNATION` publie un nouveau message de
 suivi, qui sera tenu à jour comme les autres. Si un
-message suivi est supprimé dans Discord, le script arrête simplement de le suivre.
+message suivi est supprimé dans Discord, le script arrête simplement de le suivre ; si
+c'est l'adresse du webhook qui est erronée, le suivi est conservé et reprend une fois
+l'adresse corrigée. Le suivi repose sur les éphémérides du MPC : avec
+`ephemerides: false`, il est désactivé.
 
 ### Règles de calcul des conseils
 
