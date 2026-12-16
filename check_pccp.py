@@ -608,6 +608,14 @@ def observing_plan(obj: dict, rows: list, now: datetime.datetime, cfg: dict):
     return build_plan(obj, runs, moon_waxing(rows), cfg) if runs else None
 
 
+def row_position(row: dict) -> tuple:
+    """Position d'une ligne d'éphéméride (« 11 20 43.7 », « +11 19 00 ») en heures et degrés."""
+    h, m, sec = (float(x) for x in row["ra"].split())
+    d, dm, ds = (abs(float(x)) for x in row["dec"].split())
+    sign = -1.0 if row["dec"].strip().startswith("-") else 1.0
+    return h + m / 60 + sec / 3600, sign * (d + dm / 60 + ds / 3600)
+
+
 def tracking_view(obj: dict, rows: list, cached_run: list,
                   now: datetime.datetime, cfg: dict) -> dict:
     """
@@ -625,14 +633,29 @@ def tracking_view(obj: dict, rows: list, cached_run: list,
       des données, ou aucune plage n'est trouvée alors que la fenêtre de la
       veille, décalée de 24 h, tomberait après la dernière ligne. Mieux vaut
       alors attendre que de modifier le message.
+    - La position (RA/Dec) est celle des éphémérides au début de la nuit, et
+      sert aussi au calcul de la fenêtre. Celle de la PCCP suit l'objet d'heure
+      en heure : elle ferait modifier le message sans rien apporter de neuf.
+      Sans fenêtre de nuit, c'est la position à 00:00 UTC.
     """
     o    = dict(obj, plan=None, windows=[], window="—", partial=False)
     step = datetime.timedelta(minutes=EPH_STEP_MIN)
+
+    def set_position(row):
+        try:
+            o["ra_h"], o["dec_d"] = row_position(row)
+            o["pos_time"] = row["dt"]
+        except (KeyError, ValueError):
+            pass   # ligne illisible : on garde la position de la PCCP
+
     runs = night_runs(rows, now, cfg)
     if not runs:
         if cached_run and rows:
             expected_end = cached_run[-1]["dt"] + datetime.timedelta(hours=24)
             o["partial"] = rows[-1]["dt"] < expected_end
+        midnight = next((r for r in rows if (r["dt"].hour, r["dt"].minute) == (0, 0)), None)
+        if midnight:
+            set_position(midnight)
         return o
 
     if cached_run:
@@ -642,9 +665,10 @@ def tracking_view(obj: dict, rows: list, cached_run: list,
 
     run = next((x for x in runs if span_min(x) >= cfg["min_session_min"]), runs[0])
     o["partial"] = run[-1] is rows[-1]
+    set_position(run[0])
 
     js, je = julian_day(run[0]["dt"]), julian_day(run[-1]["dt"])
-    wins = night_windows(obj["ra_h"], obj["dec_d"], js - EPH_STEP_MIN / 1440.0,
+    wins = night_windows(o["ra_h"], o["dec_d"], js - EPH_STEP_MIN / 1440.0,
                          cfg["obs_lat"], cfg["obs_lon"], cfg["min_alt_obj"], cfg["max_sun_alt"],
                          true_start=True)
     wins = [w for w in wins if w[0] <= je and w[1] >= js][:1]
@@ -929,7 +953,9 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False,
         {"name": "Observations", "inline": True,
          "value": f"{obj.get('nobs', '?')} (arc {obj.get('arc', '?')} j)\n"
                   f"[Liste des observations]({observations_url(obj['desig'])})"},
-        {"name": "RA / Dec",
+        # Message suivi : position des éphémérides au début de la nuit (voir tracking_view)
+        {"name": (f"RA / Dec à {hm(obj['pos_time'])} UTC" if tracking and obj.get("pos_time")
+                  else "RA / Dec"),
          "value": f"RA {format_ra(obj['ra_h'])}  |  Dec {obj['dec_d']:+.2f}°",
          "inline": False},
     ]

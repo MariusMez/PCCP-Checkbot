@@ -257,6 +257,10 @@ l'objet reste sur la PCCP :
   l'altitude instantanée disparaît, et le pied indique « Mis à jour le … ».
 - Pendant la nuit, le message continue de décrire la nuit entière ; il passe à la nuit
   suivante quand le MPC la couvre en totalité, quelques heures après l'aube.
+- La **position** d'un message suivi (« RA / Dec à 00:30 UTC ») est celle des
+  éphémérides au début de la nuit affichée : elle n'est actualisée qu'à chaque nouvelle
+  nuit. La position de la PCCP, elle, suit l'objet d'heure en heure ; s'en servir ferait
+  modifier le message sans rien apporter de neuf.
 - Quand l'objet est absent de la PCCP depuis **une heure**, le message passe une
   dernière fois à **« Retiré de la PCCP »** (bandeau gris, sans éphémérides), puis le
   suivi s'arrête. Ce délai évite de se fier à une page incomplète ou vide servie par
