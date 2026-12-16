@@ -243,15 +243,19 @@ l'objet reste sur la PCCP :
 
 - À la publication, le script demande à Discord l'identifiant du message et le garde
   dans `state.json`.
-- À chaque passage, il recalcule le message pour la **prochaine nuit** et ne le modifie
-  que si son contenu a changé : nouvelle nuit, orbite révisée par le MPC, nouvelles
-  observations sur la PCCP. Sans changement, rien n'est envoyé.
+- À chaque passage, il recalcule tout le message pour la **prochaine nuit** — score PCCP,
+  magnitude, nombre d'observations et arc, position, éphémérides, conseils — et ne le
+  modifie que si son contenu a changé : nouvelle nuit, orbite révisée par le MPC,
+  nouvelles observations sur la PCCP. Sans changement, rien n'est envoyé.
 - Le message devient alors un message de **suivi** (titre « (suivi) », bandeau bleu) :
   l'altitude instantanée disparaît, et le pied indique « Mis à jour le … ».
 - Pendant la nuit, le message continue de décrire la nuit entière ; il passe à la nuit
   suivante quand le MPC la couvre en totalité, quelques heures après l'aube.
 - Quand l'objet quitte la PCCP, le message passe une dernière fois à **« Retiré de la
-  PCCP »** (bandeau gris, sans éphémérides), puis le suivi s'arrête.
+  PCCP »** (bandeau gris, sans éphémérides), puis le suivi s'arrête. Si c'est toute la
+  PCCP qui se vide, le script attend qu'elle le reste une heure avant de le faire, pour
+  ne pas se fier à une page vide servie par erreur ; une PCCP injoignable ne déclenche
+  jamais ce retrait.
 
 À savoir : une modification ne notifie personne et le message reste à sa place dans le
 salon. Les messages publiés avant l'activation du suivi ne sont pas concernés. Si un

@@ -9,12 +9,15 @@ Les changements notables de PCCP Comet Watch, du plus récent au plus ancien.
   tant qu'un objet reste sur la PCCP, son message est modifié pour décrire la nuit à
   venir (éphémérides, fenêtre, déplacement, Lune, poses, meilleur créneau, méridien).
   Il n'est modifié que si son contenu change. Quand l'objet quitte la PCCP, le message
-  passe à « Retiré de la PCCP ». Réglage `discord_update`.
+  passe à « Retiré de la PCCP » ; si toute la PCCP se vide, après une heure. Réglage
+  `discord_update`.
 - `--preview DESIGNATION --update` : aperçu de la version « suivi » d'un message.
 
 ### Modifié
-- Les heures de la fenêtre d'observation sont arrondies à la minute la plus proche
-  (05:30 au lieu de 05:29).
+- Les heures de la fenêtre d'observation tombent sur des minutes entières : l'heure
+  UTC et l'heure locale affichées concordent toujours.
+- L'état est enregistré dès l'annonce : un passage interrompu ne fait pas republier
+  l'alerte.
 
 ## [1.2] — 2026-12-16
 

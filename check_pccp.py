@@ -107,6 +107,15 @@ def _r(d): return d * math.pi / 180.0
 def _d(r): return r * 180.0 / math.pi
 
 
+def utc_now() -> datetime.datetime:
+    """
+    Heure du passage : UTC, naïve, à la minute. Sans secondes, les bornes de
+    fenêtre tombent sur des minutes entières, et l'heure UTC affichée concorde
+    avec l'heure locale que Discord calcule de son côté.
+    """
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, second=0, microsecond=0)
+
+
 def julian_day(dt: datetime.datetime) -> float:
     """Date Julienne d'un datetime UTC naïf."""
     a = (14 - dt.month) // 12
@@ -303,6 +312,7 @@ def fetch_pccp():
 # de pose (Tycho).
 
 EPH_STEP_MIN = 30
+EMPTY_GRACE_MIN = 60   # PCCP vide depuis ce délai : ses objets sont tenus pour retirés
 
 
 def eph_query(cfg: dict, desigs: list) -> str:
@@ -583,13 +593,19 @@ def tracking_view(obj: dict, rows: list, cached_run: list,
       message décrit la nuit entière jusqu'à sa fin.
     - La fenêtre est calculée à partir du début de la plage, pas de l'heure
       du passage.
-    - partial=True quand la plage touche la fin des 24 h fournies par le MPC :
-      la nuit suivante n'est pas encore complète, mieux vaut attendre.
+    - partial=True quand les éphémérides du MPC (22 à 23 h à venir seulement)
+      ne couvrent pas encore toute la nuit suivante : la plage touche la fin
+      des données, ou aucune plage n'est trouvée alors que la fenêtre de la
+      veille, décalée de 24 h, tomberait après la dernière ligne. Mieux vaut
+      alors attendre que de modifier le message.
     """
     o    = dict(obj, plan=None, windows=[], window="—", partial=False)
     step = datetime.timedelta(minutes=EPH_STEP_MIN)
     runs = night_runs(rows, now, cfg)
     if not runs:
+        if cached_run and rows:
+            expected_end = cached_run[-1]["dt"] + datetime.timedelta(hours=24)
+            o["partial"] = rows[-1]["dt"] < expected_end
         return o
 
     if cached_run:
@@ -714,6 +730,7 @@ def plan_texts(plan: dict, cfg: dict) -> dict:
 #   seen       : désignations présentes sur la PCCP au passage précédent
 #   notified   : désignations déjà annoncées (et toujours sur la PCCP)
 #   last_check : date du dernier passage (None = premier lancement)
+#   empty_since: début de la période où la PCCP est vide (absent sinon)
 #   messages   : messages Discord tenus à jour, par désignation :
 #                id (identifiant Discord), embeds (dernier contenu publié,
 #                sans l'heure), run (lignes d'éphéméride de la nuit affichée)
@@ -831,7 +848,8 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False,
             description = (f"Tenu à jour · prochaine fenêtre depuis {site} : "
                            f"{plan['run'][0]['dt']:%Y-%m-%d %H:%M} UTC")
         else:
-            description = f"Tenu à jour · pas de fenêtre de nuit depuis {site} dans les prochaines 24 h"
+            description = (f"Tenu à jour · aucune fenêtre de nuit depuis {site} "
+                           "dans les éphémérides du MPC")
         if obj["mag"] > cfg["max_mag"]:
             description += (f"\n⚠️ Magnitude {obj['mag']:.1f}, au-delà de la limite "
                             f"de l'instrument ({cfg['max_mag']:g})")
@@ -1050,17 +1068,21 @@ def update_tracked(cfg: dict, messages: dict, by_desig: dict, eph,
             continue
         entry = messages[desig]
         gone  = desig not in by_desig
-        if gone:
-            embeds = removed_embeds(desig, entry["embeds"], time_str)
-        else:
-            if eph is None or desig not in eph:
-                continue   # pas de réponse du MPC pour cet objet : on réessaiera
-            view = tracking_view(by_desig[desig], eph[desig], load_rows(entry.get("run")), now, cfg)
-            if view["partial"]:
-                continue   # la nuit suivante n'est pas encore complète côté MPC
-            embeds = build_embeds(view, cfg, time_str, tracking=True)
-            if comparable(embeds) == entry["embeds"]:
-                continue   # rien n'a changé
+        try:
+            if gone:
+                embeds = removed_embeds(desig, entry["embeds"], time_str)
+            else:
+                if eph is None or desig not in eph:
+                    continue   # pas de réponse du MPC pour cet objet : on réessaiera
+                view = tracking_view(by_desig[desig], eph[desig], load_rows(entry.get("run")), now, cfg)
+                if view["partial"]:
+                    continue   # la nuit suivante n'est pas encore complète côté MPC
+                embeds = build_embeds(view, cfg, time_str, tracking=True)
+                if comparable(embeds) == entry["embeds"]:
+                    continue   # rien n'a changé
+        except Exception as e:   # un objet en erreur ne doit pas bloquer les autres
+            report.append(f"[WARN] {desig} : suivi impossible à ce passage ({type(e).__name__} : {e})")
+            continue
 
         if posted:
             time.sleep(1)
@@ -1156,7 +1178,7 @@ def check():
 
     max_sun = cfg["max_sun_alt"]
 
-    now      = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    now      = utc_now()
     jd_now   = julian_day(now)
     s_alt    = sun_alt(jd_now, cfg["obs_lat"], cfg["obs_lon"])
     is_night = s_alt < max_sun
@@ -1177,9 +1199,21 @@ def check():
         # PCCP vide : on note seulement le passage. Ainsi un premier lancement
         # sur une PCCP vide compte, et les objets suivants seront bien annoncés.
         print(f"[{time_str}] La PCCP est vide.")
+        since = state.setdefault("empty_since", time_str)
         state["last_check"] = time_str
         save_state(state)
+        # Une page vide servie par erreur ne doit pas marquer tous les messages
+        # « Retiré » : on attend qu'elle le reste EMPTY_GRACE_MIN minutes.
+        try:
+            empty_min = (now - datetime.datetime.strptime(since, "%Y-%m-%d %H:%M UTC")).total_seconds() / 60
+        except ValueError:
+            empty_min = 0
+        if state["messages"] and tracking_enabled(cfg) and empty_min >= EMPTY_GRACE_MIN:
+            for line in update_tracked(cfg, state["messages"], {}, {}, now, time_str):
+                print(line)
+            save_state(state)
         return
+    state.pop("empty_since", None)
 
     # ── Objets à évaluer ────────────────────────────────────────────────
     first_run  = state["last_check"] is None
@@ -1260,19 +1294,24 @@ def check():
                         "run":    dump_rows(view["plan"]["run"]) if view["plan"] else [],
                     }
 
-    # ── Suivi des messages déjà publiés ──────────────────────────────────
-    if tracking_enabled(cfg) and not first_run:
-        by_desig = {o["desig"]: o for o in objects}
-        for line in update_tracked(cfg, messages, by_desig, eph, now, time_str,
-                                   skip={o["desig"] for o in to_alert}):
-            print(line)
-
     # L'état n'est enregistré qu'après l'envoi : un objet n'entre dans
-    # « notified » que s'il a réellement été annoncé.
+    # « notified » que s'il a réellement été annoncé. Il l'est aussitôt, avant
+    # le suivi : un passage interrompu pendant les mises à jour ne doit pas
+    # faire republier l'alerte au passage suivant.
     state["seen"]       = sorted(current)
     state["notified"]   = sorted(notified)
     state["last_check"] = time_str
     save_state(state)
+
+    # ── Suivi des messages déjà publiés ──────────────────────────────────
+    if tracking_enabled(cfg) and not first_run and messages:
+        by_desig = {o["desig"]: o for o in objects}
+        try:
+            for line in update_tracked(cfg, messages, by_desig, eph, now, time_str,
+                                       skip={o["desig"] for o in to_alert}):
+                print(line)
+        finally:
+            save_state(state)   # garde les mises à jour faites, même en cas d'interruption
 
 
 def render_embeds(embeds: list) -> str:
@@ -1297,7 +1336,7 @@ def preview(desig: str, send: bool, tracking: bool = False):
     sans toucher à state.json. Avec send=True, le publie comme message de test.
     """
     cfg      = load_config()
-    now      = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    now      = utc_now()
     jd_now   = julian_day(now)
     is_night = sun_alt(jd_now, cfg["obs_lat"], cfg["obs_lon"]) < cfg["max_sun_alt"]
     time_str = now.strftime("%Y-%m-%d %H:%M UTC")
