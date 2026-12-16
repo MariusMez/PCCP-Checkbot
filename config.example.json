@@ -8,6 +8,8 @@
   "ephemerides": true,
   "obs_code": "R85",
   "fwhm_arcsec": 3.0,
+  "max_trail_fwhm": 0.5,
+  "sub_exposure_steps": [1, 2, 3, 5, 10, 15, 30, 60, 90, 120],
   "max_sub_exposure_s": 60,
   "ref_mag": 21.0,
   "ref_stack_min": 180,

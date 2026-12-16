@@ -59,7 +59,9 @@ DEFAULT_CONFIG = {
     "obs_code":    "R85",  # code MPC de l'observatoire ("" = lon/lat/alt ci-dessus)
 
     # Conseils de pose (Tycho) — à ajuster selon l'instrument
-    "fwhm_arcsec":        3.0,    # FWHM typique : filé max toléré par pose (")
+    "fwhm_arcsec":        3.0,    # FWHM typique des étoiles (")
+    "max_trail_fwhm":     0.5,    # filé maximal toléré pendant une pose, en FWHM
+    "sub_exposure_steps": [1, 2, 3, 5, 10, 15, 30, 60, 90, 120],   # paliers de pose (s)
     "max_sub_exposure_s": 60,     # pose unitaire la plus longue utilisée (s)
     "ref_mag":            21.0,   # magnitude de référence…
     "ref_stack_min":      180,    # …mesurable avec ce temps de pose cumulé (min)
@@ -288,7 +290,6 @@ def fetch_pccp() -> list:
 # de pose (Tycho).
 
 EPH_STEP_MIN = 30
-NICE_SUBS    = (1, 2, 3, 5, 8, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300)
 
 
 def eph_query(cfg: dict, desigs: list) -> str:
@@ -388,20 +389,25 @@ def tycho_advice(mag: float, run: list, cfg: dict) -> dict:
     """
     Conseils de pose pour un empilement synthétique (Tycho).
 
-    Pose unitaire : l'objet ne doit pas filer de plus d'une FWHM par pose,
-      t ≤ 60 × FWHM / vitesse("/min), plafonné à max_sub_exposure_s.
+    Pose unitaire : l'objet ne doit pas filer de plus de max_trail_fwhm × FWHM
+      pendant une pose, t ≤ 60 × max_trail_fwhm × fwhm_arcsec / vitesse("/min)
+      (soit 30 × FWHM / v pour une demi-FWHM), plafonné à max_sub_exposure_s
+      et arrondi vers le bas à un palier de sub_exposure_steps.
     Temps cumulé par mesure : ref_stack_min pour ref_mag, puis un facteur
-      10^(0,8 × Δmag) (fond de ciel dominant : SNR ∝ √t).
+      10^(0,8 × Δmag) (fond de ciel dominant : SNR ∝ √t), arrondi à la minute
+      supérieure. Il ne dépend pas de la pose unitaire : le nombre de poses
+      s'en déduit (10 min = 20 × 30 s ou 10 × 60 s).
     Durée de session : n_measures mesures, avec un plancher min_session_min.
     """
-    rate    = max(r["rate"] for r in run)
-    t_trail = 60.0 * cfg["fwhm_arcsec"] / rate if rate > 0 else float("inf")
-    t_max   = min(t_trail, cfg["max_sub_exposure_s"])
-    sub     = max([t for t in NICE_SUBS + (cfg["max_sub_exposure_s"],) if t <= t_max] or [1])
+    rate      = max(r["rate"] for r in run)
+    max_trail = cfg["max_trail_fwhm"] * cfg["fwhm_arcsec"]
+    t_trail   = 60.0 * max_trail / rate if rate > 0 else float("inf")
+    t_max     = min(t_trail, cfg["max_sub_exposure_s"])
+    steps     = sorted(cfg["sub_exposure_steps"])
+    sub       = max([t for t in steps if t <= t_max] or steps[:1])
 
-    stack_min   = cfg["ref_stack_min"] * 10 ** (0.8 * (mag - cfg["ref_mag"]))
-    n_sub       = max(1, math.ceil(stack_min * 60.0 / sub))
-    stack_min   = n_sub * sub / 60.0
+    stack_min   = max(1, math.ceil(cfg["ref_stack_min"] * 10 ** (0.8 * (mag - cfg["ref_mag"]))))
+    n_sub       = math.ceil(stack_min * 60.0 / sub)
     session_min = max(cfg["n_measures"] * stack_min, cfg["min_session_min"])
     window_min  = span_min(run)
 
@@ -414,7 +420,8 @@ def tycho_advice(mag: float, run: list, cfg: dict) -> dict:
         warning = (f"fenêtre de {fmt_dur(window_min)} : de quoi faire {n_fit} mesure"
                    f"{'s' if n_fit > 1 else ''} sur {cfg['n_measures']}")
 
-    return dict(sub=sub, t_trail=t_trail, trail_limited=t_trail < cfg["max_sub_exposure_s"],
+    return dict(sub=sub, t_trail=t_trail, max_trail=max_trail,
+                trail_limited=t_trail < cfg["max_sub_exposure_s"],
                 n_sub=n_sub, stack_min=stack_min, session_min=session_min,
                 window_min=window_min, warning=warning)
 
@@ -572,6 +579,15 @@ def eph_table(runs: list, flip=None) -> str:
     return "\n".join(lines)
 
 
+def sub_detail(plan: dict) -> str:
+    """Justification de la pose unitaire : filé obtenu, et ce qui la limite."""
+    ty    = plan["tycho"]
+    trail = f"filé de {ty['sub'] / 60.0 * plan['rate_max']:.1f}\""
+    if ty["trail_limited"]:
+        return f"{trail} ; limite de {ty['max_trail']:g}\" atteinte en {ty['t_trail']:.0f} s"
+    return f"{trail} ; pose plafonnée"
+
+
 def plan_texts(plan: dict, cfg: dict) -> dict:
     """Phrases du plan d'observation, communes à la console et à Discord."""
     ty, moon, slot = plan["tycho"], plan["moon"], plan["slot"]
@@ -586,13 +602,9 @@ def plan_texts(plan: dict, cfg: dict) -> dict:
     moon_txt = (f"{moon['emoji']} Éclairée à {moon['illum'] * 100:.0f} %, "
                 f"à {moon['dist']}° de l'objet. {moon['presence']} : incidence {moon['level']}")
 
-    if ty["trail_limited"]:
-        sub = (f"pose unitaire {ty['sub']} s (l'objet parcourt "
-               f"{cfg['fwhm_arcsec']:g}\" en {ty['t_trail']:.0f} s)")
-    else:
-        sub = f"pose unitaire {ty['sub']} s (filé de {ty['sub'] / 60.0 * plan['rate_max']:.1f}\")"
-    poses = (f"{sub} ; {ty['n_sub']} pose{'s' if ty['n_sub'] > 1 else ''} par mesure "
-             f"({fmt_dur(ty['stack_min'])}) ; durée minimale {fmt_dur(ty['session_min'])} "
+    sub = f"pose unitaire {ty['sub']} s ({sub_detail(plan)})"
+    poses = (f"{sub} ; {ty['n_sub']} × {ty['sub']} s par mesure "
+             f"({fmt_dur(ty['stack_min'])} empilées) ; durée minimale {fmt_dur(ty['session_min'])} "
              f"pour {cfg['n_measures']} mesures")
 
     s, e = slot[0], slot[-1]
@@ -740,14 +752,8 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False) -> lis
                                  f"à {moon['dist']}° de l'objet\n"
                                  f"{moon['presence']} → incidence **{moon['level']}**")})
 
-        if ty["trail_limited"]:
-            sub = (f"Pose unitaire : **{ty['sub']} s** max "
-                   f"(l'objet parcourt {cfg['fwhm_arcsec']:g}\" en {ty['t_trail']:.0f} s)")
-        else:
-            sub = (f"Pose unitaire : **{ty['sub']} s** "
-                   f"(filé de {ty['sub'] / 60.0 * plan['rate_max']:.1f}\" par pose)")
-        poses = [sub,
-                 f"Par mesure : **{ty['n_sub']} pose{'s' if ty['n_sub'] > 1 else ''}**, "
+        poses = [f"Pose unitaire : **{ty['sub']} s** ({sub_detail(plan)})",
+                 f"Par mesure : **{ty['n_sub']} × {ty['sub']} s**, "
                  f"soit {fmt_dur(ty['stack_min'])} empilées",
                  f"Durée minimale : **{fmt_dur(ty['session_min'])}** ({cfg['n_measures']} mesures)"]
         if ty["warning"]:

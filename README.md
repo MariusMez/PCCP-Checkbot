@@ -84,7 +84,8 @@ Copiez `config.example.json` en `config.json` (ignoré par git : il contient l'U
 | `discord_enabled` / `discord_webhook_url` | `false` / — | Alertes Discord |
 | `macos_notify` | `true` | Notification macOS |
 | `ephemerides` / `obs_code` | `true` / `R85` | Éphémérides MPC jointes à l'alerte, pour ce code d'observatoire |
-| `fwhm_arcsec` | `3.0` | FWHM typique (") : filé maximal toléré par pose |
+| `fwhm_arcsec` / `max_trail_fwhm` | `3.0` / `0.5` | FWHM typique ("), et filé maximal toléré par pose en FWHM |
+| `sub_exposure_steps` | `[1, 2, 3, 5, 10, 15, 30, 60, 90, 120]` | Paliers de pose unitaire (s) |
 | `max_sub_exposure_s` | `60` | Pose unitaire la plus longue (s) |
 | `ref_mag` / `ref_stack_min` | `21.0` / `180` | Magnitude mesurable avec ce temps de pose cumulé (min) |
 | `n_measures` / `min_session_min` | `3` / `30` | Mesures visées par nuit, durée de session plancher (min) |

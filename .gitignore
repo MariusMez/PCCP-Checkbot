@@ -9,3 +9,6 @@ state.json.tmp
 
 # IDE
 .idea/
+
+# Cache Python
+__pycache__/

@@ -136,7 +136,9 @@ Voir [section 6](#6-planification-automatique-launchagent).
   "ephemerides": true,      // Joindre les éphémérides MPC aux alertes Discord
   "obs_code":    "R85",     // Code MPC de l'observatoire ("" = lon/lat/alt ci-dessus)
 
-  "fwhm_arcsec":        3.0,   // FWHM typique (") : filé maximal toléré par pose
+  "fwhm_arcsec":        3.0,   // FWHM typique des étoiles (")
+  "max_trail_fwhm":     0.5,   // Filé maximal toléré pendant une pose, en FWHM
+  "sub_exposure_steps": [1, 2, 3, 5, 10, 15, 30, 60, 90, 120],  // Paliers de pose (s)
   "max_sub_exposure_s": 60,    // Pose unitaire la plus longue utilisée (s)
   "ref_mag":            21.0,  // Magnitude de référence…
   "ref_stack_min":      180,   // …mesurable avec ce temps de pose cumulé (min)
@@ -240,8 +242,8 @@ MPC pour le code `obs_code`.
 
 | Conseil | Règle |
 |---------|-------|
-| Pose unitaire | L'objet ne doit pas filer de plus d'une FWHM : `60 × fwhm_arcsec / vitesse("/min)`, plafonné à `max_sub_exposure_s`, arrondi à une valeur usuelle inférieure |
-| Poses par mesure | `ref_stack_min` minutes cumulées pour `ref_mag`, multiplié par `10^(0,8 × Δmag)` (fond de ciel dominant : 1 magnitude de plus demande 6,3 fois plus de temps) |
+| Pose unitaire | L'objet ne doit pas filer de plus de `max_trail_fwhm` × `fwhm_arcsec` pendant une pose : `60 × max_trail_fwhm × fwhm_arcsec / vitesse("/min)`, soit `30 × FWHM / v` par défaut, plafonné à `max_sub_exposure_s` et arrondi vers le bas à un palier de `sub_exposure_steps` (exemple : 1,92"/min → 47 s → 30 s) |
+| Poses par mesure | Durée cumulée : `ref_stack_min` minutes pour `ref_mag`, multipliée par `10^(0,8 × Δmag)` (fond de ciel dominant : 1 magnitude de plus demande 6,3 fois plus de temps), arrondie à la minute supérieure. Elle ne dépend pas de la pose unitaire : 10 min font 20 × 30 s ou 10 × 60 s |
 | Durée minimale | `n_measures` mesures, avec un plancher de `min_session_min` |
 | Incidence de la Lune | Nulle si elle est couchée pendant toute la fenêtre ; sinon faible sous 25 % d'éclairement ; forte à moins de 30° de l'objet, ou à moins de 60° au-delà de 75 % ; modérée au-delà de 50 % ou à moins de 60° ; faible dans les autres cas |
 | Meilleur créneau | Plage de la durée minimale maximisant l'altitude, pénalisée quand la Lune est levée, et placée d'un seul côté du méridien quand c'est possible |
