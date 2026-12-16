@@ -145,12 +145,20 @@ Voir [section 6](#6-planification-automatique-launchagent).
   "n_measures":         3,     // Mesures astrométriques visées par nuit
   "min_session_min":    30,    // Durée de session plancher (min)
 
+  "weather":          true,  // Météo du site dans le message (voir section 5)
+  "weather_go_pct":   70,    // Observabilité (%) à partir de laquelle le verdict est GO
+  "weather_nogo_pct": 40,    // En dessous : NO GO ; entre les deux : INCERTAIN
+  "weather_wind_max_kmh": 30,  // Vent moyen (km/h) à partir duquel on n'observe plus
+  "weather_gust_max_kmh": 50,  // Rafales (km/h) à partir desquelles on n'observe plus
+  "weather_links":    [["meteoblue", "https://…"], ["netweather", "https://…"]],  // Liens sous la prévision
+
   "macos_notify": true,     // Activer les notifications macOS
   "macos_sound":  "Glass",  // Son : Glass, Ping, Sosumi, Basso, Hero, Frog…
 
   "discord_enabled":     false,   // true pour activer Discord
   "discord_webhook_url": "",      // URL du webhook Discord (voir section 5)
-  "discord_mention":     ""       // "@here" ou "<@&ROLE_ID>" ou "" pour aucune mention
+  "discord_mention":     "",      // "@here" ou "<@&ROLE_ID>" ou "" pour aucune mention
+  "discord_update":      true     // Tenir à jour les messages déjà publiés (voir section 5)
 }
 ```
 
@@ -217,6 +225,11 @@ Chaque objet fait l'objet d'un message à deux embeds.
   mobile) la copie
 - Score PCCP, magnitude, RA/Dec, altitude, fenêtre d'observation (UTC et heure locale
   de chaque lecteur)
+- Dates au format JJ/MM/AAAA ; la découverte, donnée en jour décimal par le MPC, est
+  affichée avec son heure approchée (« 15/12/2026 ≈ 12 h UTC »)
+- **Observations** : nombre et arc, avec un lien vers la page du MPC qui liste
+  l'astrométrie de l'objet (format 80 colonnes). Le lien est retiré quand l'objet quitte
+  la PCCP, le MPC ne servant plus cette page
 - **Déplacement vu de l'observatoire** : vitesse en "/min et angle de position (P.A.,
   compté du nord vers l'est)
 - **Lune** : fraction éclairée, distance à l'objet, présence pendant la fenêtre, et
@@ -230,10 +243,86 @@ Chaque objet fait l'objet d'un message à deux embeds.
 
 **2. Les éphémérides** : positions topocentriques J2000 au pas de 30 min, pour les
 heures où il fait nuit et où l'objet dépasse `min_alt_obj`, avec altitude, vitesse et
-P.A. Le titre renvoie vers les éphémérides complètes du MPC.
+P.A. Sous le tableau, un lien ouvre la page du MPC qui recalcule ces éphémérides pour
+l'observatoire (`obs_code`) à l'instant du clic ; le titre y renvoie aussi.
 
 Si le service d'éphémérides du MPC ne répond pas, l'alerte part quand même, sans ces
 compléments.
+
+### Messages tenus à jour
+
+Avec `discord_update` (activé par défaut), chaque message publié est suivi tant que
+l'objet reste sur la PCCP :
+
+- À la publication, le script demande à Discord l'identifiant du message et le garde
+  dans `state.json`.
+- À chaque passage, il recalcule tout le message pour la **prochaine nuit** — score PCCP,
+  magnitude, nombre d'observations et arc, position, éphémérides, conseils — et ne le
+  modifie que si son contenu a changé : nouvelle nuit, orbite révisée par le MPC,
+  nouvelles observations sur la PCCP. Sans changement, rien n'est envoyé.
+- Le message devient alors un message de **suivi** (titre « (suivi) », bandeau bleu) :
+  l'altitude instantanée disparaît, et le pied indique « Mis à jour le … ».
+- Pendant la nuit, le message continue de décrire la nuit entière ; il passe à la nuit
+  suivante quand le MPC la couvre en totalité, quelques heures après l'aube.
+- La **position** d'un message suivi est celle de la PCCP, avec l'heure de son relevé
+  (« RA / Dec (le 16/12/2026 à 22:03 UTC) »). La PCCP donne la position courante, qui
+  suit l'objet ; pour ne pas modifier le message à chaque passage, elle n'est relevée
+  qu'au **crépuscule** (coucher du Soleil), puis **à chaque heure ronde de la nuit**
+  jusqu'au lever du Soleil, puis **à midi** (heure locale de la machine). La fenêtre
+  d'observation, elle, est calculée avec la position des éphémérides au début de la
+  nuit, et ne bouge donc pas d'un relevé à l'autre.
+- Quand l'objet est absent de la PCCP depuis **une heure**, le message passe une
+  dernière fois à **« Retiré de la PCCP »** (bandeau gris, sans éphémérides), puis le
+  suivi s'arrête. Ce délai évite de se fier à une page incomplète ou vide servie par
+  erreur : un objet qui disparaît brièvement puis revient garde son message et n'est
+  pas annoncé une seconde fois. Une PCCP injoignable ne déclenche jamais ce retrait.
+  Un objet qui revient après son retrait est annoncé de nouveau.
+
+À savoir : une modification ne notifie personne et le message reste à sa place dans le
+salon. Les messages publiés avant l'activation du suivi ne sont pas concernés : pour un
+objet déjà annoncé, `check_pccp.py --track DESIGNATION` publie un nouveau message de
+suivi, qui sera tenu à jour comme les autres. Si un
+message suivi est supprimé dans Discord, le script arrête simplement de le suivre ; si
+c'est l'adresse du webhook qui est erronée, le suivi est conservé et reprend une fois
+l'adresse corrigée. Le suivi repose sur les éphémérides du MPC : avec
+`ephemerides: false`, il est désactivé.
+
+### Météo du site
+
+Avec `weather` (activé par défaut), le message contient un champ **« Météo à R85
+pendant la fenêtre »**, placé sous la fenêtre d'observation :
+
+```
+🟡 INCERTAIN · observabilité 60 %
+☁️ Nuages 45 % (bas 28 · moyens 12 · hauts 17)
+🌧️ Pluie : risque 30 %, 0.4 mm annoncés · 💧 Humidité jusqu'à 92 %
+💨 Vent jusqu'à 18 km/h · rafales 33 km/h
+00h🟢 01h🟢 02h🟢 03h🟡 04h🔴 05h🔴 (UTC)
+Prévision du 15/12/2026 à 16:00 UTC · Open-Meteo · meteoblue · netweather
+```
+
+Les prévisions viennent d'[Open-Meteo](https://open-meteo.com/) (gratuit, sans clé),
+heure par heure, pour les coordonnées `obs_lat` / `obs_lon` arrondies au centième de
+degré. Seules les heures de la fenêtre d'observation de l'objet sont prises en compte.
+
+Chaque heure reçoit une note de 0 à 100 :
+
+| Facteur | Effet sur la note |
+|---|---|
+| Nuages | 100 moins la couverture la plus gênante : nuages bas, nuages moyens, ou nuages hauts comptés pour 70 % |
+| Pluie | 0 s'il pleut (≥ 0,1 mm dans l'heure) ; sinon note réduite du risque de pluie (50 % de risque → moitié) |
+| Humidité | Sans effet jusqu'à 85 % ; pénalité progressive jusqu'à 95 % (note divisée par deux) ; au-delà, note × 0,3 |
+| Vent | Sans effet jusqu'à la moitié de la limite, puis la note baisse jusqu'à 0 à la limite : `weather_wind_max_kmh` pour le vent moyen (15 → 30 km/h), `weather_gust_max_kmh` pour les rafales (25 → 50 km/h). Le plus pénalisant des deux compte ; une limite à 0 désactive le critère |
+
+L'**observabilité** est la moyenne de ces notes sur la fenêtre. Le verdict est **GO** à
+partir de `weather_go_pct` (70 %), **NO GO** sous `weather_nogo_pct` (40 %), **INCERTAIN**
+entre les deux ; les pastilles horaires suivent les mêmes seuils. Ces règles sont un
+point de départ à ajuster : elles ne tiennent pas compte du seeing, que ces données ne
+fournissent pas. Le vent est celui prévu à 10 m du sol. Les liens de `weather_links` mènent aux pages plus complètes.
+
+Dans un message tenu à jour, la météo est relevée aux mêmes moments que la position
+(crépuscule, chaque heure de la nuit, midi), et dès que la fenêtre change. Si le service
+ne répond pas, l'alerte part sans météo et un message suivi garde son dernier relevé.
 
 ### Règles de calcul des conseils
 
@@ -362,8 +451,9 @@ où L = longitude écliptique moyenne, g = anomalie moyenne.
 
 ### Fenêtre d'observation
 
-L'algorithme scrute les 25 prochaines heures par pas de 10 minutes et identifie
-les plages où simultanément :
+L'algorithme scrute les 25 prochaines heures par pas de 10 minutes, puis affine les
+bornes à la minute (première et dernière minute valides), et identifie les plages où
+simultanément :
 - Altitude du Soleil < `max_sun_alt` (nuit)
 - Altitude de l'objet ≥ `min_alt_obj`
 
@@ -376,7 +466,7 @@ sa magnitude est ≤ `max_mag`. Un objet haut seulement en plein jour n'est pas 
 |---------------------|----------------|
 | Position du Soleil  | ~1°            |
 | Altitude objet      | ~0.1°          |
-| Fenêtre d'obs.      | ~10 min        |
+| Fenêtre d'obs.      | quelques min   |
 | GMST                | < 0.01°        |
 
 Cette précision est largement suffisante pour la planification d'observations.
@@ -395,6 +485,12 @@ python3 ~/comet-watch/check_pccp.py --preview C471271
 # Idem, et publication sur Discord comme message marqué « TEST »
 python3 ~/comet-watch/check_pccp.py --preview C471271 --send
 
+# Aperçu de la version « suivi », telle qu'un message tenu à jour
+python3 ~/comet-watch/check_pccp.py --preview C471271 --update
+
+# Publie le message de suivi d'un objet de la PCCP et l'inscrit au suivi
+python3 ~/comet-watch/check_pccp.py --track C471271
+
 # Réinitialiser l'état (simule un premier lancement : liste affichée, sans alerte)
 rm ~/comet-watch/state.json && python3 ~/comet-watch/check_pccp.py
 
@@ -412,7 +508,7 @@ bash ~/comet-watch/cron_wrapper.sh
 
 | Fichier               | Description                                            | Sûr à supprimer ? |
 |-----------------------|--------------------------------------------------------|-------------------|
-| `state.json`          | Objets vus sur la PCCP (`seen`) et déjà annoncés (`notified`) | Oui (repart à zéro) |
+| `state.json`          | Objets vus sur la PCCP (`seen`), déjà annoncés (`notified`), messages Discord suivis (`messages`) | Oui (repart à zéro ; les messages déjà publiés ne sont plus tenus à jour) |
 | `state.json.lock`     | Verrou : un seul passage à la fois (pas d'alerte en double) | Oui            |
 | `watch.log`           | Journal horodaté de chaque vérification                | Oui               |
 
@@ -496,5 +592,5 @@ Améliorations possibles :
 
 ---
 
-*PCCP Comet Watch v1.2 — GAPRA / Observatoire R85, Antibes*
+*PCCP Comet Watch v1.3 — GAPRA / Observatoire R85, Antibes*
 *Données : [Minor Planet Center](https://www.minorplanetcenter.net) — IAU*

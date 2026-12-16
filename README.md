@@ -8,7 +8,13 @@ l'envoi a échoué, est réévalué à chaque passage.
 L'alerte Discord donne la désignation temporaire (copiable d'un clic), les éphémérides
 MPC de la nuit pour l'observatoire (pointage NINA), la vitesse et la direction du
 déplacement, l'incidence de la Lune, les poses conseillées pour Tycho, le meilleur créneau
-et l'heure du retournement au méridien s'il tombe pendant la fenêtre.
+et l'heure du retournement au méridien s'il tombe pendant la fenêtre. Elle indique
+aussi la météo prévue sur le site pendant la fenêtre (nuages, pluie, humidité, vent), avec un
+pourcentage d'observabilité et un verdict GO / INCERTAIN / NO GO.
+
+Tant qu'un objet reste sur la PCCP, son message Discord est tenu à jour pour toujours
+décrire la nuit à venir ; quand il en sort, le message l'indique. Voir le
+[journal des modifications](CHANGELOG.md).
 
 ---
 
@@ -67,6 +73,12 @@ python3 ~/comet-watch/check_pccp.py --preview C471271
 
 # Idem, et le publie sur Discord comme message marqué « TEST »
 python3 ~/comet-watch/check_pccp.py --preview C471271 --send
+
+# Aperçu de la version « suivi », telle qu'un message tenu à jour
+python3 ~/comet-watch/check_pccp.py --preview C471271 --update
+
+# Publie le message de suivi d'un objet de la PCCP, qui sera ensuite tenu à jour
+python3 ~/comet-watch/check_pccp.py --track C471271
 ```
 
 ---
@@ -82,6 +94,11 @@ Copiez `config.example.json` en `config.json` (ignoré par git : il contient l'U
 | `max_sun_alt` | `-12.0` | Seuil nuit (-12 nautique, -18 astronomique) |
 | `obs_lat` / `obs_lon` | `43.60` / `7.07181` | Position de R85 (degrés N / E) |
 | `discord_enabled` / `discord_webhook_url` | `false` / — | Alertes Discord |
+| `discord_update` | `true` | Tenir à jour les messages Discord déjà publiés (demande `ephemerides`) |
+| `weather` | `true` | Météo du site (Open-Meteo) et verdict GO / NO GO dans le message |
+| `weather_go_pct` / `weather_nogo_pct` | `70` / `40` | Observabilité à partir de laquelle c'est GO / en dessous de laquelle c'est NO GO |
+| `weather_wind_max_kmh` / `weather_gust_max_kmh` | `30` / `50` | Vent moyen et rafales (km/h) à partir desquels on n'observe plus |
+| `weather_links` | meteoblue, netweather | Liens affichés sous la prévision : `[["nom", "adresse"], …]` |
 | `macos_notify` | `true` | Notification macOS |
 | `ephemerides` / `obs_code` | `true` / `R85` | Éphémérides MPC jointes à l'alerte, pour ce code d'observatoire |
 | `fwhm_arcsec` / `max_trail_fwhm` | `3.0` / `0.5` | FWHM typique ("), et filé maximal toléré par pose en FWHM |
@@ -96,6 +113,6 @@ Copiez `config.example.json` en `config.json` (ignoré par git : il contient l'U
 
 | Fichier | Rôle |
 |---------|------|
-| `state.json` | Objets vus sur la PCCP et objets déjà annoncés |
+| `state.json` | Objets vus sur la PCCP, objets déjà annoncés, messages Discord suivis |
 | `state.json.lock` | Verrou : empêche deux passages simultanés |
 | `watch.log` | Journal des vérifications (via `cron_wrapper.sh`) |

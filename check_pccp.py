@@ -41,7 +41,8 @@ STATE_FILE  = os.path.join(SCRIPT_DIR, "state.json")
 PCCP_URL    = "https://data.minorplanetcenter.net/iau/NEO/pccp.txt"
 PCCP_PAGE   = "https://data.minorplanetcenter.net/iau/NEO/pccp_tabular.html"
 MPC_EPH_URL = "https://minorplanetcenter.net/cgi-bin/confirmeph2.cgi"
-USER_AGENT  = "CometWatch-R85/1.2"
+MPC_OBS_URL = "https://minorplanetcenter.net/cgi-bin/showobsorbs.cgi"   # astrométrie des objets à confirmer
+USER_AGENT  = "CometWatch-R85/1.3"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -73,6 +74,17 @@ DEFAULT_CONFIG = {
     "n_measures":         3,      # mesures astrométriques visées par nuit
     "min_session_min":    30,     # durée de session plancher (min)
 
+    # Météo du site (Open-Meteo) : nuages, pluie, humidité, verdict GO / NO GO
+    "weather":          True,
+    "weather_go_pct":   70,    # observabilité à partir de laquelle le verdict est GO
+    "weather_nogo_pct": 40,    # en dessous : NO GO ; entre les deux : INCERTAIN
+    "weather_wind_max_kmh": 30,   # vent moyen à partir duquel on n'observe plus
+    "weather_gust_max_kmh": 50,   # rafales à partir desquelles on n'observe plus
+    "weather_links": [         # pages plus complètes (seeing…), en lien sous la prévision
+        ["meteoblue", "https://www.meteoblue.com/en/weather/outdoorsports/seeing/antibes_france_3037456"],
+        ["netweather", "https://www.netweather.tv/weather-forecasts/travel/world-city-forecasts/737449~antibes,%20Provence-Alpes-Cote%20d'Azur,%20FRANCE"],
+    ],
+
     # Notifications macOS
     "macos_notify": True,
     "macos_sound":  "Glass",   # Glass, Ping, Sosumi, Basso, Hero…
@@ -81,6 +93,7 @@ DEFAULT_CONFIG = {
     "discord_enabled":     False,
     "discord_webhook_url": "",  # ← collez ici votre URL webhook Discord
     "discord_mention":     "",  # ex: "@here" ou "<@&123456789>" pour mentionner un rôle
+    "discord_update":      True,  # tenir à jour les messages déjà publiés
 }
 
 
@@ -104,6 +117,15 @@ def load_config() -> dict:
 
 def _r(d): return d * math.pi / 180.0
 def _d(r): return r * 180.0 / math.pi
+
+
+def utc_now() -> datetime.datetime:
+    """
+    Heure du passage : UTC, naïve, à la minute. Sans secondes, les bornes de
+    fenêtre tombent sur des minutes entières, et l'heure UTC affichée concorde
+    avec l'heure locale que Discord calcule de son côté.
+    """
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, second=0, microsecond=0)
 
 
 def julian_day(dt: datetime.datetime) -> float:
@@ -162,25 +184,100 @@ def sun_alt(jd: float, lat: float, lon: float) -> float:
 
 def night_windows(ra_h: float, dec_d: float, jd0: float,
                   lat: float, lon: float,
-                  min_alt: float, max_sun: float) -> list:
+                  min_alt: float, max_sun: float, true_start: bool = False) -> list:
     """
     Créneaux (début, fin) en jours juliens, dans les 25 prochaines heures,
     où il fait nuit ET où l'objet est au-dessus de min_alt (2 au maximum).
+    Recherche par pas de 10 min, puis bornes affinées à la minute : la première
+    et la dernière minute où les deux conditions sont remplies.
+    Une fenêtre déjà ouverte à jd0 commence à jd0 ; avec true_start, à son
+    vrai début, cherché en arrière (24 h au plus).
     """
-    windows, in_w, w_start = [], False, None
+    minute = 1 / 1440.0
+
+    def ok(jd):
+        return sun_alt(jd, lat, lon) < max_sun and altitude(ra_h, dec_d, jd, lat, lon) >= min_alt
+
+    def flip(jd_before, jd_after, wanted):
+        """Première minute, entre deux pas de 10 min, où l'état devient `wanted`."""
+        for m in range(1, 10):
+            if ok(jd_before + m * minute) == wanted:
+                return jd_before + m * minute
+        return jd_after
+
+    windows, in_w, w_start, prev = [], False, None, None
     for step in range(0, 25 * 60, 10):
         jd = jd0 + step / 1440.0
-        ok = sun_alt(jd, lat, lon) < max_sun and altitude(ra_h, dec_d, jd, lat, lon) >= min_alt
-        if ok and not in_w:
+        good = ok(jd)
+        if good and not in_w:
             in_w, w_start = True, jd
-        elif not ok and in_w:
+            if prev is not None:
+                w_start = flip(prev, jd, True)
+            elif true_start:
+                for _ in range(144):
+                    if not ok(w_start - 10 * minute):
+                        w_start = flip(w_start - 10 * minute, w_start, True)
+                        break
+                    w_start -= 10 * minute
+        elif not good and in_w:
             in_w = False
-            windows.append((w_start, jd))
+            windows.append((w_start, flip(prev, jd, False) - minute))
+        prev = jd
         if len(windows) >= 2:
             break
     if in_w:
         windows.append((w_start, jd0 + 25 / 24.0))
     return windows[:2]
+
+
+def last_sunset(now: datetime.datetime, cfg: dict):
+    """
+    Dernier coucher du Soleil à l'observatoire (début du crépuscule), UTC à la
+    minute, dans les 24 h écoulées ; None s'il n'y en a pas eu.
+    """
+    lat, lon, minute = cfg["obs_lat"], cfg["obs_lon"], 1 / 1440.0
+    jd = julian_day(now)
+
+    def up(j):
+        return sun_alt(j, lat, lon) >= 0.0
+
+    for k in range(144):
+        earlier, later = jd - (k + 1) * 10 * minute, jd - k * 10 * minute
+        if up(earlier) and not up(later):
+            for m in range(1, 10):
+                if not up(earlier + m * minute):
+                    return jd_to_datetime(earlier + m * minute)
+            return jd_to_datetime(later)
+    return None
+
+
+def last_local_noon(now: datetime.datetime) -> datetime.datetime:
+    """Dernier midi (12:00, heure locale de la machine) avant now, en UTC naïf."""
+    local = now.replace(tzinfo=datetime.timezone.utc).astimezone()
+    noon  = local.replace(hour=12, minute=0, second=0, microsecond=0)
+    if noon > local:
+        noon -= datetime.timedelta(days=1)
+    return noon.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def position_slot(now: datetime.datetime, cfg: dict):
+    """
+    Début de la période en cours pour la position affichée d'un message suivi.
+    Une position relevée avant cet instant est à renouveler. Les relevés se
+    font : au coucher du Soleil (crépuscule), puis à chaque heure ronde tant
+    que le Soleil est sous l'horizon (jusqu'à l'aube), puis à midi.
+    """
+    marks = [last_local_noon(now)]
+    sunset = last_sunset(now, cfg)
+    if sunset:
+        marks.append(sunset)
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    for k in range(24):   # dernière heure ronde de nuit
+        h = hour - datetime.timedelta(hours=k)
+        if sun_alt(julian_day(h), cfg["obs_lat"], cfg["obs_lon"]) < 0.0:
+            marks.append(h)
+            break
+    return max(marks)
 
 
 def format_windows(windows: list) -> str:
@@ -189,8 +286,7 @@ def format_windows(windows: list) -> str:
         return "Pas de créneau dans les 25 prochaines heures"
 
     def fmt(j):
-        frac = (j + 0.5) % 1.0
-        hh, mm = int(frac * 24), int((frac * 24 % 1) * 60)
+        hh, mm = divmod(round(((j + 0.5) % 1.0) * 1440) % 1440, 60)   # à la minute la plus proche
         return f"{hh:02d}:{mm:02d} UTC"
 
     return " | ".join(f"{fmt(s)} → {fmt(e)}" for s, e in windows)
@@ -303,6 +399,8 @@ def fetch_pccp():
 # de pose (Tycho).
 
 EPH_STEP_MIN = 30
+REMOVED_GRACE_MIN = 60   # objet absent de la PCCP depuis ce délai : tenu pour retiré
+DISCORD_UNKNOWN_MESSAGE = 10008   # code d'erreur Discord : le message n'existe plus
 
 
 def eph_query(cfg: dict, desigs: list) -> str:
@@ -358,7 +456,11 @@ def parse_ephemerides(raw: str) -> dict:
 
 
 def fetch_ephemerides(cfg: dict, desigs: list) -> dict:
-    """Éphémérides MPC des objets demandés ({} si le service ne répond pas)."""
+    """
+    Éphémérides MPC des objets demandés : {désignation: lignes}. Un objet que
+    le MPC ne connaît pas est absent du résultat ; None si le service ne
+    répond pas.
+    """
     if not desigs:
         return {}
     try:
@@ -369,7 +471,7 @@ def fetch_ephemerides(cfg: dict, desigs: list) -> dict:
             raw = r.read().decode("latin-1", errors="replace")
     except Exception as e:
         print(f"[WARN] Éphémérides MPC indisponibles : {e}", file=sys.stderr)
-        return {}
+        return None
     return parse_ephemerides(raw)
 
 
@@ -532,18 +634,15 @@ def best_slot(run: list, need_min: float, flip_dt=None) -> list:
     return run[i:i + n]
 
 
-def observing_plan(obj: dict, rows: list, now: datetime.datetime, cfg: dict):
-    """
-    Plan d'observation tiré des éphémérides MPC, ou None s'il n'y a aucune
-    ligne exploitable (service indisponible, objet jamais observable de nuit).
-    """
-    rows  = [r for r in rows if r["dt"] >= now - datetime.timedelta(minutes=EPH_STEP_MIN)]
-    night = [r for r in rows
-             if r["sun_alt"] < cfg["max_sun_alt"] and r["alt"] >= cfg["min_alt_obj"]]
-    if not night:
-        return None
+def night_runs(rows: list, now: datetime.datetime, cfg: dict) -> list:
+    """Plages à venir où il fait nuit et où l'objet dépasse min_alt_obj."""
+    rows = [r for r in rows if r["dt"] >= now - datetime.timedelta(minutes=EPH_STEP_MIN)]
+    return split_runs([r for r in rows
+                       if r["sun_alt"] < cfg["max_sun_alt"] and r["alt"] >= cfg["min_alt_obj"]])
 
-    runs = split_runs(night)
+
+def build_plan(obj: dict, runs: list, waxing: bool, cfg: dict) -> dict:
+    """Plan d'observation à partir des plages de nuit (non vides)."""
     # Plage retenue pour les conseils : la première assez longue pour une session
     run  = next((x for x in runs if span_min(x) >= cfg["min_session_min"]), runs[0])
     ty   = tycho_advice(obj["mag"], run, cfg)
@@ -551,10 +650,311 @@ def observing_plan(obj: dict, rows: list, now: datetime.datetime, cfg: dict):
     slot = best_slot(run, ty["session_min"], flip and flip["dt"])
 
     return dict(runs=runs, run=run, tycho=ty, flip=flip, slot=slot,
-                moon=moon_impact(run, waxing=rows[-1]["moon_phase"] >= rows[0]["moon_phase"]),
+                moon=moon_impact(run, waxing),
                 rate_start=run[0]["rate"], rate_end=run[-1]["rate"],
                 rate_max=max(r["rate"] for r in run),
                 pa=run[len(run) // 2]["pa"])
+
+
+def moon_waxing(rows: list) -> bool:
+    return rows[-1]["moon_phase"] >= rows[0]["moon_phase"]
+
+
+def observing_plan(obj: dict, rows: list, now: datetime.datetime, cfg: dict):
+    """
+    Plan d'observation tiré des éphémérides MPC, ou None s'il n'y a aucune
+    ligne exploitable (service indisponible, objet jamais observable de nuit).
+    """
+    runs = night_runs(rows, now, cfg)
+    return build_plan(obj, runs, moon_waxing(rows), cfg) if runs else None
+
+
+def row_position(row: dict) -> tuple:
+    """Position d'une ligne d'éphéméride (« 11 20 43.7 », « +11 19 00 ») en heures et degrés."""
+    h, m, sec = (float(x) for x in row["ra"].split())
+    d, dm, ds = (abs(float(x)) for x in row["dec"].split())
+    sign = -1.0 if row["dec"].strip().startswith("-") else 1.0
+    return h + m / 60 + sec / 3600, sign * (d + dm / 60 + ds / 3600)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MÉTÉO DU SITE (Open-Meteo)
+# ─────────────────────────────────────────────────────────────────────────────
+# Prévisions horaires gratuites et sans clé : nuages par étage, pluie, humidité, vent.
+# On en tire une note d'observabilité (0–100) pour la fenêtre de l'objet et un
+# verdict GO / INCERTAIN / NO GO. Pas de seeing dans ces données : les liens de
+# weather_links renvoient vers des pages plus complètes.
+
+WEATHER_URL  = "https://api.open-meteo.com/v1/forecast"
+WEATHER_UA   = "CometWatch/1.3"
+WEATHER_VARS = ("cloud_cover", "cloud_cover_low", "cloud_cover_mid", "cloud_cover_high",
+                "precipitation_probability", "precipitation", "relative_humidity_2m",
+                "wind_speed_10m", "wind_gusts_10m")   # vent en km/h, à 10 m
+HIGH_CLOUD_WEIGHT = 0.7   # un voile d'altitude gêne moins que des nuages bas ou moyens
+_WEATHER = {}             # prévisions du passage en cours (une seule requête)
+
+
+def fetch_weather(cfg: dict):
+    """
+    Prévisions horaires pour l'observatoire : {datetime UTC: {variable: valeur}},
+    ou None si le service ne répond pas. Coordonnées arrondies au centième de
+    degré (≈ 1 km), bien assez pour la météo.
+    """
+    query = urllib.parse.urlencode({
+        "latitude": round(cfg["obs_lat"], 2), "longitude": round(cfg["obs_lon"], 2),
+        "hourly": ",".join(WEATHER_VARS), "forecast_days": 3, "timezone": "GMT",
+    })
+    try:
+        req = urllib.request.Request(f"{WEATHER_URL}?{query}", headers={"User-Agent": WEATHER_UA})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            hourly = json.loads(r.read().decode("utf-8"))["hourly"]
+        hours = {}
+        for i, stamp in enumerate(hourly["time"]):
+            hours[datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M")] = {
+                v: (hourly[v][i] if v in hourly else None) for v in WEATHER_VARS}
+        return hours or None
+    except Exception as e:
+        print(f"[WARN] Météo indisponible : {type(e).__name__} : {e}", file=sys.stderr)
+        return None
+
+
+def site_weather(cfg: dict):
+    """Prévisions du site, demandées une seule fois par passage."""
+    if "hours" not in _WEATHER:
+        _WEATHER["hours"] = fetch_weather(cfg)
+    return _WEATHER["hours"]
+
+
+def hour_score(h: dict, cfg: dict) -> int:
+    """
+    Observabilité d'une heure, de 0 à 100 :
+      - ciel : 100 moins la couverture la plus gênante (nuages bas, moyens, ou
+        hauts comptés pour HIGH_CLOUD_WEIGHT) ;
+      - pluie : 0 s'il pleut (≥ 0,1 mm), sinon réduit du risque de pluie ;
+      - humidité : pénalité au-dessus de 85 %, forte à partir de 95 % (rosée, brume) ;
+      - vent : sans effet jusqu'à la moitié de la limite (weather_wind_max_kmh
+        pour le vent moyen, weather_gust_max_kmh pour les rafales), puis la
+        note baisse jusqu'à 0 à la limite. Le plus pénalisant des deux compte.
+    """
+    def num(key):
+        return float(h[key]) if h.get(key) is not None else 0.0
+
+    if num("precipitation") >= 0.1:
+        return 0
+    if all(h.get(k) is None for k in ("cloud_cover_low", "cloud_cover_mid", "cloud_cover_high")):
+        cover = num("cloud_cover")
+    else:
+        cover = max(num("cloud_cover_low"), num("cloud_cover_mid"),
+                    HIGH_CLOUD_WEIGHT * num("cloud_cover_high"))
+    score = (100.0 - min(cover, 100.0)) * (1 - min(num("precipitation_probability"), 100.0) / 100)
+    rh = num("relative_humidity_2m")
+    if rh >= 95:
+        score *= 0.3
+    elif rh > 85:
+        score *= 1 - 0.5 * (rh - 85) / 10
+
+    def wind_factor(value, limit):
+        if limit <= 0:
+            return 1.0   # limite désactivée
+        return max(0.0, min(1.0, 2 * (1 - value / limit)))
+
+    score *= min(wind_factor(num("wind_speed_10m"), cfg["weather_wind_max_kmh"]),
+                 wind_factor(num("wind_gusts_10m"), cfg["weather_gust_max_kmh"]))
+    return round(max(0.0, min(100.0, score)))
+
+
+def weather_key(window: tuple) -> str:
+    """Repère de la fenêtre couverte par un relevé météo."""
+    return f"{jd_to_datetime(window[0]):%Y-%m-%d %H:%M}/{jd_to_datetime(window[1]):%Y-%m-%d %H:%M}"
+
+
+def weather_summary(hours, window: tuple, now: datetime.datetime, cfg: dict):
+    """
+    Résumé météo de la fenêtre d'observation (début, fin en jours juliens) :
+    note moyenne, nuages, pluie, humidité, vent, et note de chaque heure. None sans
+    prévisions pour ces heures. Le résultat va tel quel dans state.json.
+    """
+    if not hours or not window:
+        return None
+    start, end = jd_to_datetime(window[0]), jd_to_datetime(window[1])
+    h, picked = start.replace(minute=0, second=0, microsecond=0), []
+    while h <= end:
+        if h in hours:
+            picked.append((h, hours[h]))
+        h += datetime.timedelta(hours=1)
+    if not picked:
+        return None
+
+    def values(key):
+        return [float(x[key]) for _, x in picked if x.get(key) is not None]
+
+    def mean(key):
+        v = values(key)
+        return round(sum(v) / len(v)) if v else None
+
+    scores = [hour_score(x, cfg) for _, x in picked]
+    return {
+        "at":        now.strftime("%Y-%m-%d %H:%M UTC"),
+        "key":       weather_key(window),
+        "score":     round(sum(scores) / len(scores)),
+        "cloud":     mean("cloud_cover"),
+        "low":       mean("cloud_cover_low"),
+        "mid":       mean("cloud_cover_mid"),
+        "high":      mean("cloud_cover_high"),
+        "rain_prob": round(max(values("precipitation_probability"), default=0)),
+        "rain_mm":   round(sum(values("precipitation")), 1),
+        "rh":        round(max(values("relative_humidity_2m"), default=0)),
+        "wind":      round(max(values("wind_speed_10m"), default=0)),
+        "gust":      round(max(values("wind_gusts_10m"), default=0)),
+        "hours":     [[f"{t:%H}", s] for (t, _), s in zip(picked, scores)],
+    }
+
+
+def weather_level(score: float, cfg: dict) -> tuple:
+    """(pastille, verdict) pour une note d'observabilité."""
+    if score >= cfg["weather_go_pct"]:
+        return "🟢", "GO"
+    if score >= cfg["weather_nogo_pct"]:
+        return "🟡", "INCERTAIN"
+    return "🔴", "NO GO"
+
+
+def weather_field(wx: dict, cfg: dict, site: str) -> dict:
+    """Champ Discord « Météo » d'un résumé de weather_summary."""
+    def pct(v):
+        return "?" if v is None else f"{v:g}"
+
+    icon, verdict = weather_level(wx["score"], cfg)
+    rain = f"🌧️ Pluie : risque {pct(wx['rain_prob'])} %"
+    if wx.get("rain_mm"):
+        rain += f", {wx['rain_mm']:g} mm annoncés"
+    links = "".join(f" · [{label}]({url})" for label, url in cfg.get("weather_links", []))
+    lines = [
+        f"{icon} **{verdict}** · observabilité **{wx['score']} %**",
+        f"☁️ Nuages {pct(wx['cloud'])} % (bas {pct(wx['low'])} · moyens {pct(wx['mid'])} · hauts {pct(wx['high'])})",
+        f"{rain} · 💧 Humidité jusqu'à {pct(wx['rh'])} %",
+        f"💨 Vent jusqu'à {pct(wx.get('wind'))} km/h · rafales {pct(wx.get('gust'))} km/h",
+        " ".join(f"{hh}h{weather_level(s, cfg)[0]}" for hh, s in wx["hours"]) + " (UTC)",
+        f"Prévision du {fr_dates(wx['at']).replace(' ', ' à ', 1)} · [Open-Meteo](https://open-meteo.com/){links}",
+    ]
+    return {"name": f"Météo à {site} pendant la fenêtre", "inline": False,
+            "value": clip("\n".join(lines), DISCORD_LIMITS["field_value"])}
+
+
+def tracked_weather(entry, view: dict, now: datetime.datetime, cfg: dict):
+    """
+    Météo affichée dans un message suivi. Comme la position, elle est figée
+    entre deux relevés (crépuscule, chaque heure de la nuit, midi : voir
+    position_slot) : une prévision bouge sans cesse de quelques points, et la
+    reprendre à chaque passage ferait modifier le message toutes les 15 minutes.
+    Elle est aussi refaite quand la fenêtre change. Si le service ne répond
+    pas, le dernier relevé de la même fenêtre est gardé.
+    entry : l'entrée de state["messages"], ou None pour un nouveau message.
+    """
+    if not cfg.get("weather", True):
+        return None
+    if view.get("windows"):
+        window = view["windows"][0]
+    elif view.get("plan"):   # fenêtre non calculée : les heures du tableau d'éphémérides
+        run    = view["plan"]["run"]
+        window = (julian_day(run[0]["dt"]), julian_day(run[-1]["dt"]))
+    else:
+        return None
+    wx     = (entry or {}).get("wx")
+    taken  = parse_stamp(wx.get("at")) if isinstance(wx, dict) else None
+    same   = (bool(taken) and wx.get("key") == weather_key(window)
+              and all(k in wx for k in ("score", "hours", "wind", "gust")))   # relevé complet
+    if same and taken >= position_slot(now, cfg):
+        return wx
+    return weather_summary(site_weather(cfg), window, now, cfg) or (wx if same else None)
+
+
+def tracked_position(entry, obj: dict, now: datetime.datetime, cfg: dict) -> dict:
+    """
+    Position affichée dans un message suivi : celle de la PCCP, figée, et
+    renouvelée au premier passage de chaque période (voir position_slot) : au
+    crépuscule, toutes les heures pendant la nuit, puis à midi. La PCCP donne
+    la position courante, qui suit l'objet : la reprendre à chaque passage
+    ferait modifier le message toutes les 15 minutes.
+    entry : l'entrée de state["messages"], ou None pour un nouveau message.
+    """
+    pos   = (entry or {}).get("pos")
+    taken = parse_stamp(pos.get("at")) if isinstance(pos, dict) else None
+    if taken and "ra_h" in pos and "dec_d" in pos and taken >= position_slot(now, cfg):
+        return pos
+    return {"ra_h": obj["ra_h"], "dec_d": obj["dec_d"], "at": now.strftime("%Y-%m-%d %H:%M UTC")}
+
+
+def tracking_view(obj: dict, rows: list, cached_run: list,
+                  now: datetime.datetime, cfg: dict, pos: dict = None) -> dict:
+    """
+    Vue « suivi » d'un objet déjà publié : le plan de sa prochaine nuit, décrit
+    de façon à ne pas changer d'un passage à l'autre tant que les données du
+    MPC ne changent pas (sinon le message serait modifié toutes les 15 min).
+
+    - Pendant la nuit, les lignes déjà écoulées (cached_run, gardées dans
+      state.json) sont remises devant celles que le MPC renvoie encore : le
+      message décrit la nuit entière jusqu'à sa fin.
+    - La fenêtre est calculée à partir du début de la plage, pas de l'heure
+      du passage.
+    - partial=True quand les éphémérides du MPC (22 à 23 h à venir seulement)
+      ne couvrent pas encore toute la nuit suivante : la plage touche la fin
+      des données, ou aucune plage n'est trouvée alors que la fenêtre de la
+      veille, décalée de 24 h, tomberait après la dernière ligne. Mieux vaut
+      alors attendre que de modifier le message.
+    - La position affichée (pos, voir tracked_position) est figée d'un
+      relevé au suivant (crépuscule, chaque heure de la nuit, midi). La fenêtre, elle, est calculée avec la position
+      des éphémérides au début de la nuit : celle de la PCCP, qui suit l'objet
+      d'heure en heure, la ferait bouger d'un passage à l'autre.
+    """
+    o    = dict(obj, plan=None, windows=[], window="—", partial=False)
+    o["pos"] = pos or tracked_position(None, obj, now, cfg)
+    step = datetime.timedelta(minutes=EPH_STEP_MIN)
+
+    def set_position(row):
+        try:
+            o["ra_h"], o["dec_d"] = row_position(row)
+        except (KeyError, ValueError):
+            pass   # ligne illisible : on garde la position de la PCCP
+
+    runs = night_runs(rows, now, cfg)
+    if not runs:
+        if cached_run and rows:
+            expected_end = cached_run[-1]["dt"] + datetime.timedelta(hours=24)
+            o["partial"] = rows[-1]["dt"] < expected_end
+        return o
+
+    if cached_run:
+        past = [r for r in cached_run if r["dt"] < runs[0][0]["dt"]]
+        if past and runs[0][0]["dt"] - past[-1]["dt"] <= step:
+            runs[0] = past + runs[0]
+
+    run = next((x for x in runs if span_min(x) >= cfg["min_session_min"]), runs[0])
+    o["partial"] = run[-1] is rows[-1]
+    set_position(run[0])
+
+    js, je = julian_day(run[0]["dt"]), julian_day(run[-1]["dt"])
+    wins = night_windows(o["ra_h"], o["dec_d"], js - EPH_STEP_MIN / 1440.0,
+                         cfg["obs_lat"], cfg["obs_lon"], cfg["min_alt_obj"], cfg["max_sun_alt"],
+                         true_start=True)
+    wins = [w for w in wins if w[0] <= je and w[1] >= js][:1]
+    o["windows"] = wins
+    o["window"]  = (format_windows(wins) if wins
+                    else f"{hm(run[0]['dt'])} UTC → {hm(run[-1]['dt'])} UTC")
+    # Une seule plage dans le tableau : la nuit visée. Le début de la soirée
+    # suivante, qui entre peu à peu dans les 24 h du MPC, ferait changer le
+    # message à chaque passage.
+    o["plan"] = build_plan(o, [run], moon_waxing(rows), cfg)
+    return o
+
+
+def dump_rows(rows: list) -> list:
+    """Lignes d'éphéméride → forme enregistrable dans state.json."""
+    return [dict(r, dt=r["dt"].isoformat()) for r in rows]
+
+
+def load_rows(rows: list) -> list:
+    return [dict(r, dt=datetime.datetime.fromisoformat(r["dt"])) for r in rows or []]
 
 
 def compass(pa: float) -> str:
@@ -580,7 +980,7 @@ def eph_table(runs: list, flip=None) -> str:
         for r in run:
             d = r["dt"].date()
             if d != last_date:
-                lines.append(f"── {d.isoformat()} ──")
+                lines.append(f"── {d:%d/%m/%Y} ──")
                 last_date = d
             elif r is run[0] and k:
                 lines.append("···")
@@ -648,6 +1048,12 @@ def plan_texts(plan: dict, cfg: dict) -> dict:
 #   seen       : désignations présentes sur la PCCP au passage précédent
 #   notified   : désignations déjà annoncées (et toujours sur la PCCP)
 #   last_check : date du dernier passage (None = premier lancement)
+#   messages   : messages Discord tenus à jour, par désignation :
+#                id (identifiant Discord), embeds (dernier contenu publié,
+#                sans l'heure), run (lignes d'éphéméride de la nuit affichée),
+#                pos (position affichée et heure de son relevé),
+#                wx (météo affichée, relevée aux mêmes moments),
+#                missing_since (début d'une absence de la PCCP, sinon absent)
 #
 # Un objet est annoncé une seule fois, au premier passage où il est
 # observable. Tant qu'il ne l'est pas, ou si l'envoi Discord échoue,
@@ -669,6 +1075,7 @@ def load_state() -> dict:
     state.setdefault("seen", [])
     state.setdefault("notified", [])
     state.setdefault("last_check", None)
+    state.setdefault("messages", {})
     return state
 
 
@@ -729,25 +1136,74 @@ def clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def fr_dates(text: str) -> str:
+    """Dates AAAA-MM-JJ d'un texte → JJ/MM/AAAA, pour l'affichage."""
+    return re.sub(r"\b(\d{4})-(\d{2})-(\d{2})\b", r"\3/\2/\1", text)
+
+
+def fr_discovery(disc: str) -> str:
+    """
+    Date de découverte de la PCCP (« 2026-12-15.5 », jour décimal UTC)
+    → « 15/12/2026 ≈ 12 h UTC ».
+    """
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})(\.\d+)?", disc.strip())
+    if not m:
+        return disc
+    text = f"{int(m.group(3)):02d}/{int(m.group(2)):02d}/{m.group(1)}"
+    if m.group(4):
+        text += f" ≈ {min(round(float(m.group(4)) * 24), 23)} h UTC"
+    return text
+
+
 def discord_time(dt: datetime.datetime) -> str:
     """Heure affichée par Discord dans le fuseau de chaque lecteur."""
     return f"<t:{int(dt.replace(tzinfo=datetime.timezone.utc).timestamp())}:t>"
 
 
 def jd_to_datetime(jd: float) -> datetime.datetime:
-    return datetime.datetime(1970, 1, 1) + datetime.timedelta(days=jd - 2440587.5)
+    """Jour julien → datetime UTC naïf, à la seconde la plus proche."""
+    dt = datetime.datetime(1970, 1, 1) + datetime.timedelta(days=jd - 2440587.5, microseconds=500000)
+    return dt.replace(microsecond=0)
 
 
-def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False) -> list:
+def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False,
+                 tracking: bool = False) -> list:
     """
-    Embeds Discord d'un objet (complété par evaluate(), et par observing_plan()
-    dans obj["plan"] si les éphémérides sont disponibles) : l'alerte, puis le
-    tableau d'éphémérides.
+    Embeds Discord d'un objet : l'alerte, puis le tableau d'éphémérides.
+
+    Alerte (par défaut) : obj vient de evaluate(), avec observing_plan() dans
+    obj["plan"] si les éphémérides sont disponibles.
+    Suivi (tracking=True) : obj vient de tracking_view(). Le message ne dépend
+    alors plus de l'heure du passage : ni statut « maintenant », ni altitude
+    instantanée, mais la date de mise à jour en pied de message.
     """
     site  = str(cfg.get("obs_code", "")).strip() or "R85"
-    color = 0x00FF00 if obj["obs_now"] else 0xFFAA00   # vert / orange
-    emoji = "🟢" if obj["obs_now"] else "🟡"
     plan  = obj.get("plan")
+    label = "🧪 TEST — " if test else ""
+    stamp = fr_dates(time_str)
+    if tracking:
+        color = 0x3498DB   # bleu
+        title = f"{label}🔭 {obj['desig']} — Comète possible PCCP (suivi)"
+        if plan:
+            # Même début que le champ « Fenêtre d'observation »
+            start = (jd_to_datetime(obj["windows"][0][0]) if obj.get("windows")
+                     else plan["run"][0]["dt"])
+            description = (f"Tenu à jour · prochaine fenêtre depuis {site} : "
+                           f"{start:%d/%m/%Y %H:%M} UTC")
+        else:
+            description = (f"Tenu à jour · aucune fenêtre de nuit depuis {site} "
+                           "dans les éphémérides du MPC")
+        if obj["mag"] > cfg["max_mag"]:
+            description += (f"\n⚠️ Magnitude {obj['mag']:.1f}, au-delà de la limite "
+                            f"de l'instrument ({cfg['max_mag']:g})")
+        footer = f"PCCP Watch R85 — Antibes | Mis à jour le {stamp}"
+    else:
+        color = 0x00FF00 if obj["obs_now"] else 0xFFAA00   # vert / orange
+        title = (f"{label}{'🟢' if obj['obs_now'] else '🟡'} {obj['desig']} "
+                 "— Nouvelle comète possible PCCP")
+        description = (f"**Observable maintenant** depuis {site} !" if obj["obs_now"]
+                       else f"Observable ce soir depuis {site}")
+        footer = f"PCCP Watch R85 — Antibes | {stamp}"
 
     window = obj.get("window", "—")
     if obj.get("windows"):
@@ -755,23 +1211,35 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False) -> lis
             f"{discord_time(jd_to_datetime(s))} → {discord_time(jd_to_datetime(e))}"
             for s, e in obj["windows"])
 
+    # Message suivi : position de la PCCP à son dernier relevé (tracked_position)
+    pos = obj.get("pos") if tracking else None
+    if pos:
+        pos_name  = f"RA / Dec (le {fr_dates(pos['at']).replace(' ', ' à ', 1)})"
+        pos_value = f"RA {format_ra(pos['ra_h'])}  |  Dec {pos['dec_d']:+.2f}°"
+    else:
+        pos_name  = "RA / Dec"
+        pos_value = f"RA {format_ra(obj['ra_h'])}  |  Dec {obj['dec_d']:+.2f}°"
+
     fields = [
         # Bloc de code : un clic (ou un appui long sur mobile) copie la désignation
         {"name": "Désignation temporaire", "value": f"```\n{obj['desig']}\n```", "inline": False},
         {"name": "Score PCCP",    "value": f"{obj['score']}%",         "inline": True},
         {"name": "Magnitude",     "value": f"{obj['mag']:.1f}",         "inline": True},
-        {"name": "Découverte",    "value": obj["disc"],                  "inline": True},
-        {"name": "Observations",  "value": f"{obj.get('nobs', '?')} (arc {obj.get('arc', '?')} j)", "inline": True},
-        {"name": "RA / Dec",
-         "value": f"RA {format_ra(obj['ra_h'])}  |  Dec {obj['dec_d']:+.2f}°",
-         "inline": False},
-        {"name": "Altitude (maintenant)",
-         "value": f"{obj['alt_now']:.1f}°  (max 24h : {obj['max_alt']:.1f}°)",
-         "inline": False},
-        {"name": "Fenêtre d'observation",
-         "value": window,
+        {"name": "Découverte",    "value": fr_discovery(obj["disc"]),    "inline": True},
+        # Le lien ouvre l'astrométrie publiée par le MPC (format 80 colonnes), tant que
+        # l'objet est sur la PCCP
+        {"name": "Observations", "inline": True,
+         "value": f"{obj.get('nobs', '?')} (arc {obj.get('arc', '?')} j)\n"
+                  f"[Liste des observations]({observations_url(obj['desig'])})"},
+        {"name": pos_name, "value": pos_value,
          "inline": False},
     ]
+    if not tracking:
+        fields.append({"name": "Altitude (maintenant)", "inline": False,
+                       "value": f"{obj['alt_now']:.1f}°  (max 24h : {obj['max_alt']:.1f}°)"})
+    fields.append({"name": "Fenêtre d'observation", "value": window, "inline": False})
+    if obj.get("weather"):
+        fields.append(weather_field(obj["weather"], cfg, site))
 
     if plan:
         ty, moon, slot = plan["tycho"], plan["moon"], plan["slot"]
@@ -807,7 +1275,7 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False) -> lis
             fields.append({"name": "Retournement au méridien", "inline": False,
                            "value": (f"**{hm(flip['dt'])} UTC** ({discord_time(flip['dt'])} heure locale)"
                                      f" · objet à {flip['alt']:.0f}° de haut\n{txt['flip_note']}")})
-    elif cfg.get("ephemerides", True):
+    elif cfg.get("ephemerides", True) and not tracking:
         fields.append({"name": "Éphémérides", "inline": False,
                        "value": "Pas d'éphémérides exploitables pour cette nuit — "
                                 f"voir la [page PCCP]({PCCP_PAGE})."})
@@ -816,86 +1284,233 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False) -> lis
         f["value"] = clip(f["value"], DISCORD_LIMITS["field_value"])
 
     embeds = [{
-        "title":       clip(f"{'🧪 TEST — ' if test else ''}{emoji} {obj['desig']} — Nouvelle comète possible PCCP",
-                            DISCORD_LIMITS["title"]),
-        "description": (f"**Observable maintenant** depuis {site} !" if obj["obs_now"]
-                        else f"Observable ce soir depuis {site}"),
+        "title":       clip(title, DISCORD_LIMITS["title"]),
+        "description": description,
         "color":       color,
         "fields":      fields,
-        "footer":      {"text": f"PCCP Watch R85 — Antibes | {time_str}"},
+        "footer":      {"text": footer},
         "url":         PCCP_PAGE,
     }]
 
     if plan:
         runs = plan["runs"]
         table = eph_table(runs, plan["flip"])
-        if len(table) > 3800:   # nuit très longue : une ligne par heure suffit
+        if len(table) > 3500:   # nuit très longue : une ligne par heure suffit
             table = eph_table([[r for r in run if r["dt"].minute == 0] or run[:1] for run in runs])
+        # Page du MPC qui recalcule ces éphémérides pour l'observatoire, à l'instant du clic
+        eph_url = f"{MPC_EPH_URL}?{eph_query(cfg, [obj['desig']])}"
         embeds.append({
             "title":       f"📋 Éphémérides {site} — {obj['desig']}",
             "description": clip(f"Nuit, objet à plus de {cfg['min_alt_obj']:g}° · positions "
-                                f"topocentriques J2000, heures UTC\n```\n{table}\n```",
+                                f"topocentriques J2000, heures UTC\n```\n{table}\n```\n"
+                                f"🔗 [Éphémérides complètes pour {site} sur le site du MPC]({eph_url})",
                                 DISCORD_LIMITS["description"]),
             "color":       color,
             "footer":      {"text": "Source : Minor Planet Center"},
-            "url":         f"{MPC_EPH_URL}?{eph_query(cfg, [obj['desig']])}",
+            "url":         eph_url,
         })
     return embeds
 
 
-def post_webhook(url: str, payload: dict, retry: bool = True) -> bool:
-    """Poste un message sur le webhook ; True si Discord l'a accepté."""
+def comparable(embeds: list) -> list:
+    """Embeds sans leur pied de message (qui porte l'heure), tels que relus de state.json."""
+    return json.loads(json.dumps([{k: v for k, v in e.items() if k != "footer"} for e in embeds]))
+
+
+def observations_url(desig: str) -> str:
+    """Page du MPC qui liste les observations d'un objet de la PCCP."""
+    return f"{MPC_OBS_URL}?{urllib.parse.urlencode({'Obj': desig, 'obs': 'y'})}"
+
+
+def removed_embeds(desig: str, embeds: list, time_str: str) -> list:
+    """Dernier état d'un message suivi, quand son objet a quitté la PCCP."""
+    stamp = fr_dates(time_str)
+    # Sans les liens vers les observations : le MPC ne les sert plus pour un objet retiré
+    fields = [dict(f, value="\n".join(l for l in f["value"].split("\n") if MPC_OBS_URL not in l))
+              for f in embeds[0].get("fields", [])[:5]]   # désignation et données PCCP
+    return [{
+        "title":       f"⚪ {desig} — Retiré de la PCCP",
+        "description": (f"Cet objet n'est plus sur la PCCP (constaté le {stamp}) : le MPC l'a "
+                        "confirmé, désigné ou écarté. Les éphémérides de ce message ne sont plus "
+                        "tenues à jour."),
+        "color":       0x95A5A6,   # gris
+        "fields":      fields,
+        "footer":      {"text": f"PCCP Watch R85 — Antibes | Mis à jour le {stamp}"},
+        "url":         PCCP_PAGE,
+    }]
+
+
+def webhook_endpoint(url: str, message_id: str = None) -> str:
+    """Adresse de publication (qui renvoie le message créé) ou de modification."""
+    parts = urllib.parse.urlsplit(url)
+    query = dict(urllib.parse.parse_qsl(parts.query))   # garde un éventuel thread_id
+    path  = parts.path.rstrip("/")
+    if message_id:
+        path += f"/messages/{message_id}"
+    else:
+        query["wait"] = "true"
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path,
+                                    urllib.parse.urlencode(query), ""))
+
+
+def post_webhook(url: str, payload: dict, message_id: str = None, retry: bool = True) -> tuple:
+    """
+    Publie un message sur le webhook, ou modifie le message message_id.
+    Renvoie (statut, identifiant du message) ; statut : "ok", "gone" (le
+    message à modifier n'existe plus) ou "error".
+    """
     req = urllib.request.Request(
-        url,
+        webhook_endpoint(url, message_id),
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
-        method="POST",
+        method="PATCH" if message_id else "POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             if r.status in (200, 204):
-                return True
+                try:
+                    return "ok", str(json.loads(r.read().decode("utf-8"))["id"])
+                except Exception:
+                    return "ok", message_id   # accepté, mais sans identifiant en retour
             print(f"[WARN] Discord webhook réponse inattendue : {r.status}", file=sys.stderr)
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")[:300]
+        body = e.read().decode("utf-8", errors="replace")
+        try:
+            api_code = json.loads(body).get("code")
+        except Exception:
+            api_code = None
+        body = body[:300]
         if e.code == 429 and retry:   # limite de débit : on attend, puis un seul nouvel essai
             try:
                 wait = float(json.loads(body).get("retry_after", 1))
             except Exception:
                 wait = 1.0
             time.sleep(min(wait, 10.0) + 0.2)
-            return post_webhook(url, payload, retry=False)
+            return post_webhook(url, payload, message_id, retry=False)
+        # 404 : seul « Unknown Message » dit que le message a été supprimé. Un
+        # webhook inconnu (adresse erronée ou révoquée) répond aussi 404 : c'est
+        # alors une erreur, et le suivi est conservé.
+        if e.code == 404 and message_id and api_code == DISCORD_UNKNOWN_MESSAGE:
+            return "gone", message_id
         print(f"[ERROR] Discord webhook : HTTP {e.code} {body}", file=sys.stderr)
     except Exception as e:
         print(f"[ERROR] Discord webhook : {e}", file=sys.stderr)
-    return False
+    return "error", message_id
 
 
-def notify_discord(cfg: dict, objects_info: list, time_str: str, test: bool = False) -> set:
+def notify_discord(cfg: dict, objects_info: list, time_str: str, test: bool = False) -> dict:
     """
     Publie un message par objet (alerte + éphémérides) via le webhook.
-    Renvoie les désignations effectivement publiées.
+    Renvoie {désignation: identifiant du message} pour les objets publiés
+    (identifiant None si Discord ne l'a pas renvoyé).
     """
     webhook_url = cfg.get("discord_webhook_url", "").strip()
     if not webhook_url:
         print("[WARN] discord_webhook_url non défini dans config.json", file=sys.stderr)
-        return set()
+        return {}
 
     mention = cfg.get("discord_mention", "")
-    sent = set()
+    sent = {}
     for i, obj in enumerate(objects_info):
-        payload = {"embeds": build_embeds(obj, cfg, time_str, test)}
+        payload = {"embeds": build_embeds(obj, cfg, time_str, test, tracking=obj.get("tracking", False))}
         if mention and i == 0 and not test:
             payload["content"] = mention
         if i:
             time.sleep(1)   # reste sous la limite de débit des webhooks
-        if post_webhook(webhook_url, payload):
-            sent.add(obj["desig"])
+        status, message_id = post_webhook(webhook_url, payload)
+        if status == "ok":
+            sent[obj["desig"]] = message_id
     return sent
 
 
-def announce(cfg: dict, objs: list, time_str: str) -> set:
-    """Envoie les alertes ; renvoie les désignations effectivement annoncées."""
+def parse_stamp(stamp):
+    """Horodatage de state.json (« 2026-12-16 09:58 UTC ») → datetime, ou None s'il est illisible."""
+    try:
+        return datetime.datetime.strptime(stamp, "%Y-%m-%d %H:%M UTC")
+    except (TypeError, ValueError):
+        return None
+
+
+def minutes_since(stamp: str, now: datetime.datetime) -> float:
+    """Minutes écoulées depuis un horodatage de state.json (0 s'il est illisible)."""
+    then = parse_stamp(stamp)
+    return (now - then).total_seconds() / 60 if then else 0.0
+
+
+def tracking_enabled(cfg: dict) -> bool:
+    """Le suivi repose sur les éphémérides du MPC : sans elles, pas de suivi."""
+    return bool(cfg.get("discord_enabled", False) and cfg.get("discord_update", True)
+                and cfg.get("ephemerides", True) and cfg.get("discord_webhook_url", "").strip())
+
+
+def update_tracked(cfg: dict, messages: dict, by_desig: dict, eph,
+                   now: datetime.datetime, time_str: str, skip=()) -> list:
+    """
+    Tient à jour les messages Discord déjà publiés (messages : la table
+    state["messages"], modifiée sur place) :
+      - objet toujours sur la PCCP : le message est modifié si son contenu
+        (hors heure de mise à jour) a changé ;
+      - objet absent de la PCCP depuis REMOVED_GRACE_MIN minutes : dernier
+        état « Retiré de la PCCP », puis fin du suivi. Avant ce délai rien ne
+        bouge : une page incomplète ou vide servie par erreur, ou un objet
+        retiré puis remis, ne doit ni marquer le message ni refaire une alerte.
+    Renvoie les lignes à afficher dans le rapport.
+    """
+    url, report, posted = cfg["discord_webhook_url"].strip(), [], False
+    for desig in list(messages):
+        if desig in skip:
+            continue
+        entry = messages[desig]
+        gone  = desig not in by_desig
+        if gone:
+            if minutes_since(entry.setdefault("missing_since", time_str), now) < REMOVED_GRACE_MIN:
+                continue   # absence trop récente pour conclure
+        else:
+            entry.pop("missing_since", None)
+        try:
+            if gone:
+                embeds = removed_embeds(desig, entry["embeds"], time_str)
+            else:
+                if not (eph or {}).get(desig):
+                    continue   # pas d'éphémérides du MPC pour cet objet : on réessaiera
+                pos  = tracked_position(entry, by_desig[desig], now, cfg)
+                view = tracking_view(by_desig[desig], eph[desig], load_rows(entry.get("run")), now, cfg, pos)
+                if view["partial"]:
+                    continue   # la nuit suivante n'est pas encore complète côté MPC
+                view["weather"] = tracked_weather(entry, view, now, cfg)
+                embeds = build_embeds(view, cfg, time_str, tracking=True)
+                if comparable(embeds) == entry["embeds"]:
+                    continue   # rien n'a changé
+        except Exception as e:   # un objet en erreur ne doit pas bloquer les autres
+            report.append(f"[WARN] {desig} : suivi impossible à ce passage ({type(e).__name__} : {e})")
+            continue
+
+        if posted:
+            time.sleep(1)
+        posted = True
+        status, _ = post_webhook(url, {"embeds": embeds}, message_id=entry["id"])
+        if status == "gone":
+            del messages[desig]
+            report.append(f"✏️  {desig} : message Discord introuvable (supprimé ?), suivi arrêté")
+        elif status == "ok" and gone:
+            del messages[desig]
+            report.append(f"✏️  {desig} : retiré de la PCCP, message Discord mis à jour une dernière fois")
+        elif status == "ok":
+            entry["embeds"] = comparable(embeds)
+            entry["run"]    = dump_rows(view["plan"]["run"]) if view["plan"] else []
+            entry["pos"]    = pos
+            entry["wx"]     = view.get("weather")
+            report.append(f"✏️  {desig} : message Discord mis à jour")
+        else:
+            report.append(f"[WARN] {desig} : mise à jour du message Discord échouée, nouvel essai au prochain passage")
+    return report
+
+
+def announce(cfg: dict, objs: list, time_str: str) -> dict:
+    """
+    Envoie les alertes ; renvoie {désignation: identifiant du message Discord}
+    pour les objets effectivement annoncés (None sans Discord).
+    """
     desigs   = [o["desig"] for o in objs]
     count    = len(desigs)
     plural_e = "s" if count > 1 else ""
@@ -910,7 +1525,7 @@ def announce(cfg: dict, objs: list, time_str: str) -> set:
 
     if cfg.get("discord_enabled", False):
         return notify_discord(cfg, objs, time_str)
-    return set(desigs)
+    return dict.fromkeys(desigs)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -963,10 +1578,11 @@ def main():
 
 def check():
     cfg = load_config()
+    _WEATHER.clear()
 
     max_sun = cfg["max_sun_alt"]
 
-    now      = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    now      = utc_now()
     jd_now   = julian_day(now)
     s_alt    = sun_alt(jd_now, cfg["obs_lat"], cfg["obs_lon"])
     is_night = s_alt < max_sun
@@ -987,15 +1603,33 @@ def check():
         # PCCP vide : on note seulement le passage. Ainsi un premier lancement
         # sur une PCCP vide compte, et les objets suivants seront bien annoncés.
         print(f"[{time_str}] La PCCP est vide.")
+        state.pop("empty_since", None)   # ancien champ, remplacé par missing_since
         state["last_check"] = time_str
         save_state(state)
+        # Les messages suivis passent à « Retiré » après le délai de grâce ; leurs
+        # objets sont alors oubliés, pour être réannoncés s'ils reviennent.
+        messages = state["messages"]
+        if messages and tracking_enabled(cfg):
+            before = set(messages)
+            try:
+                for line in update_tracked(cfg, messages, {}, {}, now, time_str):
+                    print(line)
+            finally:
+                dropped = before - set(messages)
+                state["seen"]     = [d for d in state["seen"] if d not in dropped]
+                state["notified"] = [d for d in state["notified"] if d not in dropped]
+                save_state(state)
         return
+    state.pop("empty_since", None)
 
     # ── Objets à évaluer ────────────────────────────────────────────────
     first_run  = state["last_check"] is None
     current    = {o["desig"] for o in objects}
     new_desigs = current - set(state["seen"])
-    notified   = set(state["notified"]) & current   # oublie les objets sortis de la PCCP
+    # Un objet sorti de la PCCP est oublié, sauf si son message est encore suivi :
+    # absent depuis peu, il n'est pas réannoncé s'il revient.
+    in_grace   = (set(state["messages"]) - current) if tracking_enabled(cfg) else set()
+    notified   = set(state["notified"]) & (current | in_grace)
 
     # Tout objet pas encore annoncé est réévalué : nouveau, resté non
     # observable jusqu'ici, ou dont l'envoi a échoué au passage précédent.
@@ -1005,10 +1639,18 @@ def check():
 
     # Plan d'observation (éphémérides MPC) des objets à annoncer. Sans réponse
     # du MPC, l'alerte part quand même, sans ce complément.
-    if to_alert and not first_run and cfg.get("ephemerides", True):
-        eph = fetch_ephemerides(cfg, [o["desig"] for o in to_alert])
+    messages = state["messages"]
+    tracked  = [d for d in messages if d in current] if tracking_enabled(cfg) else []
+    eph      = {}
+    if not first_run and cfg.get("ephemerides", True) and (to_alert or tracked):
+        wanted = [o["desig"] for o in to_alert]
+        eph = fetch_ephemerides(cfg, wanted + [d for d in tracked if d not in wanted])
         for o in to_alert:
-            o["plan"] = observing_plan(o, eph.get(o["desig"], []), now, cfg)
+            o["plan"] = observing_plan(o, (eph or {}).get(o["desig"], []), now, cfg)
+    if not first_run and cfg.get("weather", True):
+        for o in to_alert:
+            if o.get("windows"):
+                o["weather"] = weather_summary(site_weather(cfg), o["windows"][0], now, cfg)
 
     # ── Rapport texte ────────────────────────────────────────────────────
     lines = [
@@ -1049,18 +1691,45 @@ def check():
     # ── Notifications ────────────────────────────────────────────────────
     if to_alert:
         sent = announce(cfg, to_alert, time_str)
-        notified |= sent
+        notified |= set(sent)
         failed = [o["desig"] for o in to_alert if o["desig"] not in sent]
         if failed:
             print(f"[WARN] Non annoncé(s) : {', '.join(failed)} — nouvel essai au prochain passage",
                   file=sys.stderr)
+        if tracking_enabled(cfg):
+            # Référence pour le suivi : ce que donnerait une mise à jour avec les
+            # données d'aujourd'hui. Le message ne sera modifié que si elles changent.
+            for o in to_alert:
+                if sent.get(o["desig"]):
+                    pos  = tracked_position(None, o, now, cfg)
+                    view = tracking_view(o, (eph or {}).get(o["desig"], []), None, now, cfg, pos)
+                    view["weather"] = tracked_weather(None, view, now, cfg)
+                    messages[o["desig"]] = {
+                        "id":     sent[o["desig"]],
+                        "embeds": comparable(build_embeds(view, cfg, time_str, tracking=True)),
+                        "run":    dump_rows(view["plan"]["run"]) if view["plan"] else [],
+                        "pos":    pos,
+                        "wx":     view["weather"],
+                    }
 
     # L'état n'est enregistré qu'après l'envoi : un objet n'entre dans
-    # « notified » que s'il a réellement été annoncé.
-    state["seen"]       = sorted(current)
+    # « notified » que s'il a réellement été annoncé. Il l'est aussitôt, avant
+    # le suivi : un passage interrompu pendant les mises à jour ne doit pas
+    # faire republier l'alerte au passage suivant.
+    state["seen"]       = sorted(current | (set(state["seen"]) & in_grace))
     state["notified"]   = sorted(notified)
     state["last_check"] = time_str
     save_state(state)
+
+    # ── Suivi des messages déjà publiés ──────────────────────────────────
+    if tracking_enabled(cfg) and not first_run and messages:
+        by_desig = {o["desig"]: o for o in objects}
+        try:
+            for line in update_tracked(cfg, messages, by_desig, eph, now, time_str,
+                                       skip={o["desig"] for o in to_alert}):
+                print(line)
+        finally:
+            save_state(state)   # garde les mises à jour faites, même en cas d'interruption
 
 
 def render_embeds(embeds: list) -> str:
@@ -1079,13 +1748,13 @@ def render_embeds(embeds: list) -> str:
     return "\n".join(out)
 
 
-def preview(desig: str, send: bool):
+def preview(desig: str, send: bool, tracking: bool = False):
     """
     Affiche le message Discord qui serait publié pour un objet de la PCCP,
     sans toucher à state.json. Avec send=True, le publie comme message de test.
     """
     cfg      = load_config()
-    now      = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    now      = utc_now()
     jd_now   = julian_day(now)
     is_night = sun_alt(jd_now, cfg["obs_lat"], cfg["obs_lon"]) < cfg["max_sun_alt"]
     time_str = now.strftime("%Y-%m-%d %H:%M UTC")
@@ -1094,28 +1763,98 @@ def preview(desig: str, send: bool):
     if desig not in objects:
         sys.exit(f"{desig} n'est pas sur la PCCP. Objets actuels : {', '.join(objects) or 'aucun'}")
 
-    o = evaluate(objects[desig], jd_now, is_night, cfg)
-    if cfg.get("ephemerides", True):
-        o["plan"] = observing_plan(o, fetch_ephemerides(cfg, [desig]).get(desig, []), now, cfg)
-    if not o["observable"]:
-        print(f"ℹ️  {desig} ne serait pas annoncé : {', '.join(o['reasons'])}\n")
+    o   = evaluate(objects[desig], jd_now, is_night, cfg)
+    eph = (fetch_ephemerides(cfg, [desig]) or {}) if cfg.get("ephemerides", True) else {}
+    if tracking:
+        o = dict(tracking_view(o, eph.get(desig, []), None, now, cfg), tracking=True)
+        o["weather"] = tracked_weather(None, o, now, cfg)
+    else:
+        o["plan"] = observing_plan(o, eph.get(desig, []), now, cfg) if desig in eph else None
+        if cfg.get("weather", True) and o.get("windows"):
+            o["weather"] = weather_summary(site_weather(cfg), o["windows"][0], now, cfg)
+        if not o["observable"]:
+            print(f"ℹ️  {desig} ne serait pas annoncé : {', '.join(o['reasons'])}\n")
 
-    print(render_embeds(build_embeds(o, cfg, time_str, test=True)))
+    print(render_embeds(build_embeds(o, cfg, time_str, test=True, tracking=tracking)))
     if send:
         ok = notify_discord(cfg, [o], time_str, test=True)
         print("✅ Message de test publié sur Discord." if ok else "❌ Échec de l'envoi sur Discord.")
 
 
+def track(desig: str):
+    """
+    Publie le message de suivi d'un objet présent sur la PCCP et l'inscrit au
+    suivi : il sera ensuite tenu à jour comme les alertes publiées par le
+    script. Sert pour un objet annoncé avant la mise en place du suivi.
+    """
+    cfg = load_config()
+    if not tracking_enabled(cfg):
+        sys.exit("Le suivi demande discord_enabled, discord_update, ephemerides et discord_webhook_url dans config.json.")
+
+    lock = None
+    for _ in range(30):   # un passage normal peut être en cours : on attend son tour
+        lock = acquire_lock()
+        if lock:
+            break
+        time.sleep(2)
+    if lock is None:
+        sys.exit("Un passage est en cours depuis trop longtemps : réessayez dans un instant.")
+    try:
+        now      = utc_now()
+        time_str = now.strftime("%Y-%m-%d %H:%M UTC")
+        objects  = {o["desig"]: o for o in fetch_pccp() or []}
+        if desig not in objects:
+            sys.exit(f"{desig} n'est pas sur la PCCP. Objets actuels : {', '.join(objects) or 'aucun'}")
+        state = load_state()
+        if desig in state["messages"]:
+            sys.exit(f"{desig} est déjà suivi : son message Discord est tenu à jour.")
+        eph = fetch_ephemerides(cfg, [desig])
+        if eph is None or desig not in eph:
+            sys.exit("Éphémérides MPC indisponibles pour l'instant : réessayez plus tard.")
+
+        pos    = tracked_position(None, objects[desig], now, cfg)
+        view   = tracking_view(objects[desig], eph[desig], None, now, cfg, pos)
+        view["weather"] = tracked_weather(None, view, now, cfg)
+        embeds = build_embeds(view, cfg, time_str, tracking=True)
+        status, message_id = post_webhook(cfg["discord_webhook_url"].strip(), {"embeds": embeds})
+        if status != "ok" or not message_id:
+            sys.exit("❌ Échec de la publication sur Discord : rien n'a été enregistré.")
+
+        state["messages"][desig] = {
+            "id":     message_id,
+            "embeds": comparable(embeds),
+            "run":    dump_rows(view["plan"]["run"]) if view["plan"] else [],
+            "pos":    pos,
+            "wx":     view["weather"],
+        }
+        # Un objet suivi est un objet annoncé : pas de seconde alerte au passage suivant
+        state["seen"]     = sorted(set(state["seen"]) | {desig})
+        state["notified"] = sorted(set(state["notified"]) | {desig})
+        save_state(state)
+        print(render_embeds(embeds))
+        print(f"✅ {desig} : message publié sur Discord et inscrit au suivi.")
+    finally:
+        lock.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Surveillance de la PCCP du MPC.")
+    parser.add_argument("--track", metavar="DESIGNATION",
+                        help="publie le message de suivi d'un objet de la PCCP et le tient ensuite à jour")
     parser.add_argument("--preview", metavar="DESIGNATION",
                         help="affiche le message Discord d'un objet de la PCCP, sans rien publier")
+    parser.add_argument("--update", action="store_true",
+                        help="avec --preview : montre la version « suivi », telle qu'un message tenu à jour")
     parser.add_argument("--send", action="store_true",
                         help="avec --preview : publie aussi ce message sur Discord, marqué TEST")
     args = parser.parse_args()
-    if args.send and not args.preview:
-        parser.error("--send s'utilise avec --preview")
-    if args.preview:
-        preview(args.preview, args.send)
+    if (args.send or args.update) and not args.preview:
+        parser.error("--send et --update s'utilisent avec --preview")
+    if args.track and args.preview:
+        parser.error("--track et --preview ne se combinent pas")
+    if args.track:
+        track(args.track)
+    elif args.preview:
+        preview(args.preview, args.send, args.update)
     else:
         main()
