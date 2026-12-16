@@ -219,6 +219,56 @@ def night_windows(ra_h: float, dec_d: float, jd0: float,
     return windows[:2]
 
 
+def last_sunset(now: datetime.datetime, cfg: dict):
+    """
+    Dernier coucher du Soleil à l'observatoire (début du crépuscule), UTC à la
+    minute, dans les 24 h écoulées ; None s'il n'y en a pas eu.
+    """
+    lat, lon, minute = cfg["obs_lat"], cfg["obs_lon"], 1 / 1440.0
+    jd = julian_day(now)
+
+    def up(j):
+        return sun_alt(j, lat, lon) >= 0.0
+
+    for k in range(144):
+        earlier, later = jd - (k + 1) * 10 * minute, jd - k * 10 * minute
+        if up(earlier) and not up(later):
+            for m in range(1, 10):
+                if not up(earlier + m * minute):
+                    return jd_to_datetime(earlier + m * minute)
+            return jd_to_datetime(later)
+    return None
+
+
+def last_local_noon(now: datetime.datetime) -> datetime.datetime:
+    """Dernier midi (12:00, heure locale de la machine) avant now, en UTC naïf."""
+    local = now.replace(tzinfo=datetime.timezone.utc).astimezone()
+    noon  = local.replace(hour=12, minute=0, second=0, microsecond=0)
+    if noon > local:
+        noon -= datetime.timedelta(days=1)
+    return noon.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def position_slot(now: datetime.datetime, cfg: dict):
+    """
+    Début de la période en cours pour la position affichée d'un message suivi.
+    Une position relevée avant cet instant est à renouveler. Les relevés se
+    font : au coucher du Soleil (crépuscule), puis à chaque heure ronde tant
+    que le Soleil est sous l'horizon (jusqu'à l'aube), puis à midi.
+    """
+    marks = [last_local_noon(now)]
+    sunset = last_sunset(now, cfg)
+    if sunset:
+        marks.append(sunset)
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    for k in range(24):   # dernière heure ronde de nuit
+        h = hour - datetime.timedelta(hours=k)
+        if sun_alt(julian_day(h), cfg["obs_lat"], cfg["obs_lon"]) < 0.0:
+            marks.append(h)
+            break
+    return max(marks)
+
+
 def format_windows(windows: list) -> str:
     """Texte des créneaux d'observation (heures UTC)."""
     if not windows:
@@ -616,8 +666,24 @@ def row_position(row: dict) -> tuple:
     return h + m / 60 + sec / 3600, sign * (d + dm / 60 + ds / 3600)
 
 
+def tracked_position(entry, obj: dict, now: datetime.datetime, cfg: dict) -> dict:
+    """
+    Position affichée dans un message suivi : celle de la PCCP, figée, et
+    renouvelée au premier passage de chaque période (voir position_slot) : au
+    crépuscule, toutes les heures pendant la nuit, puis à midi. La PCCP donne
+    la position courante, qui suit l'objet : la reprendre à chaque passage
+    ferait modifier le message toutes les 15 minutes.
+    entry : l'entrée de state["messages"], ou None pour un nouveau message.
+    """
+    pos   = (entry or {}).get("pos")
+    taken = parse_stamp(pos.get("at")) if isinstance(pos, dict) else None
+    if taken and "ra_h" in pos and "dec_d" in pos and taken >= position_slot(now, cfg):
+        return pos
+    return {"ra_h": obj["ra_h"], "dec_d": obj["dec_d"], "at": now.strftime("%Y-%m-%d %H:%M UTC")}
+
+
 def tracking_view(obj: dict, rows: list, cached_run: list,
-                  now: datetime.datetime, cfg: dict) -> dict:
+                  now: datetime.datetime, cfg: dict, pos: dict = None) -> dict:
     """
     Vue « suivi » d'un objet déjà publié : le plan de sa prochaine nuit, décrit
     de façon à ne pas changer d'un passage à l'autre tant que les données du
@@ -633,18 +699,18 @@ def tracking_view(obj: dict, rows: list, cached_run: list,
       des données, ou aucune plage n'est trouvée alors que la fenêtre de la
       veille, décalée de 24 h, tomberait après la dernière ligne. Mieux vaut
       alors attendre que de modifier le message.
-    - La position (RA/Dec) est celle des éphémérides au début de la nuit, et
-      sert aussi au calcul de la fenêtre. Celle de la PCCP suit l'objet d'heure
-      en heure : elle ferait modifier le message sans rien apporter de neuf.
-      Sans fenêtre de nuit, c'est la position à 00:00 UTC.
+    - La position affichée (pos, voir tracked_position) est figée d'un
+      relevé au suivant (crépuscule, chaque heure de la nuit, midi). La fenêtre, elle, est calculée avec la position
+      des éphémérides au début de la nuit : celle de la PCCP, qui suit l'objet
+      d'heure en heure, la ferait bouger d'un passage à l'autre.
     """
     o    = dict(obj, plan=None, windows=[], window="—", partial=False)
+    o["pos"] = pos or tracked_position(None, obj, now, cfg)
     step = datetime.timedelta(minutes=EPH_STEP_MIN)
 
     def set_position(row):
         try:
             o["ra_h"], o["dec_d"] = row_position(row)
-            o["pos_time"] = row["dt"]
         except (KeyError, ValueError):
             pass   # ligne illisible : on garde la position de la PCCP
 
@@ -653,9 +719,6 @@ def tracking_view(obj: dict, rows: list, cached_run: list,
         if cached_run and rows:
             expected_end = cached_run[-1]["dt"] + datetime.timedelta(hours=24)
             o["partial"] = rows[-1]["dt"] < expected_end
-        midnight = next((r for r in rows if (r["dt"].hour, r["dt"].minute) == (0, 0)), None)
-        if midnight:
-            set_position(midnight)
         return o
 
     if cached_run:
@@ -784,7 +847,9 @@ def plan_texts(plan: dict, cfg: dict) -> dict:
 #   last_check : date du dernier passage (None = premier lancement)
 #   messages   : messages Discord tenus à jour, par désignation :
 #                id (identifiant Discord), embeds (dernier contenu publié,
-#                sans l'heure), run (lignes d'éphéméride de la nuit affichée)
+#                sans l'heure), run (lignes d'éphéméride de la nuit affichée),
+#                pos (position affichée et heure de son relevé),
+#                missing_since (début d'une absence de la PCCP, sinon absent)
 #
 # Un objet est annoncé une seule fois, au premier passage où il est
 # observable. Tant qu'il ne l'est pas, ou si l'envoi Discord échoue,
@@ -942,6 +1007,15 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False,
             f"{discord_time(jd_to_datetime(s))} → {discord_time(jd_to_datetime(e))}"
             for s, e in obj["windows"])
 
+    # Message suivi : position de la PCCP à son dernier relevé (tracked_position)
+    pos = obj.get("pos") if tracking else None
+    if pos:
+        pos_name  = f"RA / Dec (le {fr_dates(pos['at']).replace(' ', ' à ', 1)})"
+        pos_value = f"RA {format_ra(pos['ra_h'])}  |  Dec {pos['dec_d']:+.2f}°"
+    else:
+        pos_name  = "RA / Dec"
+        pos_value = f"RA {format_ra(obj['ra_h'])}  |  Dec {obj['dec_d']:+.2f}°"
+
     fields = [
         # Bloc de code : un clic (ou un appui long sur mobile) copie la désignation
         {"name": "Désignation temporaire", "value": f"```\n{obj['desig']}\n```", "inline": False},
@@ -953,10 +1027,7 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False,
         {"name": "Observations", "inline": True,
          "value": f"{obj.get('nobs', '?')} (arc {obj.get('arc', '?')} j)\n"
                   f"[Liste des observations]({observations_url(obj['desig'])})"},
-        # Message suivi : position des éphémérides au début de la nuit (voir tracking_view)
-        {"name": (f"RA / Dec à {hm(obj['pos_time'])} UTC" if tracking and obj.get("pos_time")
-                  else "RA / Dec"),
-         "value": f"RA {format_ra(obj['ra_h'])}  |  Dec {obj['dec_d']:+.2f}°",
+        {"name": pos_name, "value": pos_value,
          "inline": False},
     ]
     if not tracking:
@@ -1146,12 +1217,18 @@ def notify_discord(cfg: dict, objects_info: list, time_str: str, test: bool = Fa
     return sent
 
 
+def parse_stamp(stamp):
+    """Horodatage de state.json (« 2026-12-16 09:58 UTC ») → datetime, ou None s'il est illisible."""
+    try:
+        return datetime.datetime.strptime(stamp, "%Y-%m-%d %H:%M UTC")
+    except (TypeError, ValueError):
+        return None
+
+
 def minutes_since(stamp: str, now: datetime.datetime) -> float:
     """Minutes écoulées depuis un horodatage de state.json (0 s'il est illisible)."""
-    try:
-        return (now - datetime.datetime.strptime(stamp, "%Y-%m-%d %H:%M UTC")).total_seconds() / 60
-    except (TypeError, ValueError):
-        return 0.0
+    then = parse_stamp(stamp)
+    return (now - then).total_seconds() / 60 if then else 0.0
 
 
 def tracking_enabled(cfg: dict) -> bool:
@@ -1190,7 +1267,8 @@ def update_tracked(cfg: dict, messages: dict, by_desig: dict, eph,
             else:
                 if not (eph or {}).get(desig):
                     continue   # pas d'éphémérides du MPC pour cet objet : on réessaiera
-                view = tracking_view(by_desig[desig], eph[desig], load_rows(entry.get("run")), now, cfg)
+                pos  = tracked_position(entry, by_desig[desig], now, cfg)
+                view = tracking_view(by_desig[desig], eph[desig], load_rows(entry.get("run")), now, cfg, pos)
                 if view["partial"]:
                     continue   # la nuit suivante n'est pas encore complète côté MPC
                 embeds = build_embeds(view, cfg, time_str, tracking=True)
@@ -1213,6 +1291,7 @@ def update_tracked(cfg: dict, messages: dict, by_desig: dict, eph,
         elif status == "ok":
             entry["embeds"] = comparable(embeds)
             entry["run"]    = dump_rows(view["plan"]["run"]) if view["plan"] else []
+            entry["pos"]    = pos
             report.append(f"✏️  {desig} : message Discord mis à jour")
         else:
             report.append(f"[WARN] {desig} : mise à jour du message Discord échouée, nouvel essai au prochain passage")
@@ -1409,11 +1488,13 @@ def check():
             # données d'aujourd'hui. Le message ne sera modifié que si elles changent.
             for o in to_alert:
                 if sent.get(o["desig"]):
-                    view = tracking_view(o, (eph or {}).get(o["desig"], []), None, now, cfg)
+                    pos  = tracked_position(None, o, now, cfg)
+                    view = tracking_view(o, (eph or {}).get(o["desig"], []), None, now, cfg, pos)
                     messages[o["desig"]] = {
                         "id":     sent[o["desig"]],
                         "embeds": comparable(build_embeds(view, cfg, time_str, tracking=True)),
                         "run":    dump_rows(view["plan"]["run"]) if view["plan"] else [],
+                        "pos":    pos,
                     }
 
     # L'état n'est enregistré qu'après l'envoi : un objet n'entre dans
@@ -1513,7 +1594,8 @@ def track(desig: str):
         if eph is None or desig not in eph:
             sys.exit("Éphémérides MPC indisponibles pour l'instant : réessayez plus tard.")
 
-        view   = tracking_view(objects[desig], eph[desig], None, now, cfg)
+        pos    = tracked_position(None, objects[desig], now, cfg)
+        view   = tracking_view(objects[desig], eph[desig], None, now, cfg, pos)
         embeds = build_embeds(view, cfg, time_str, tracking=True)
         status, message_id = post_webhook(cfg["discord_webhook_url"].strip(), {"embeds": embeds})
         if status != "ok" or not message_id:
@@ -1523,6 +1605,7 @@ def track(desig: str):
             "id":     message_id,
             "embeds": comparable(embeds),
             "run":    dump_rows(view["plan"]["run"]) if view["plan"] else [],
+            "pos":    pos,
         }
         # Un objet suivi est un objet annoncé : pas de seconde alerte au passage suivant
         state["seen"]     = sorted(set(state["seen"]) | {desig})

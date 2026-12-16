@@ -12,7 +12,7 @@ Les changements notables de PCCP Comet Watch, du plus récent au plus ancien.
   passe à « Retiré de la PCCP » après une heure d'absence : un objet qui disparaît
   brièvement puis revient garde son message et n'est pas annoncé deux fois. Réglage
   `discord_update` (demande `ephemerides`).
-  La position affichée est celle du début de la nuit, actualisée à chaque nouvelle nuit.
+  La position affichée est relevée au crépuscule, à chaque heure de la nuit, puis à midi.
 - `--preview DESIGNATION --update` : aperçu de la version « suivi » d'un message.
 - `--track DESIGNATION` : publie le message de suivi d'un objet déjà sur la PCCP et le
   tient ensuite à jour (pour les objets annoncés avant la mise en place du suivi).
