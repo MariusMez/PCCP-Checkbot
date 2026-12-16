@@ -413,6 +413,7 @@ bash ~/comet-watch/cron_wrapper.sh
 | Fichier               | Description                                            | Sûr à supprimer ? |
 |-----------------------|--------------------------------------------------------|-------------------|
 | `state.json`          | Objets vus sur la PCCP (`seen`) et déjà annoncés (`notified`) | Oui (repart à zéro) |
+| `state.json.lock`     | Verrou : un seul passage à la fois (pas d'alerte en double) | Oui            |
 | `watch.log`           | Journal horodaté de chaque vérification                | Oui               |
 
 ---
@@ -424,6 +425,18 @@ bash ~/comet-watch/cron_wrapper.sh
 - Vérifiez votre connexion internet
 - Testez : `curl https://data.minorplanetcenter.net/iau/NEO/pccp.txt`
 - Le MPC peut être temporairement indisponible — le script réessaiera au prochain passage
+
+### "config.json illisible"
+
+Le script s'arrête sans rien annoncer ni enregistrer tant que `config.json` contient
+une erreur de syntaxe (virgule en trop, guillemet manquant). Vérifiez-le avec
+`python3 -m json.tool config.json` ; les objets en attente seront annoncés au passage
+suivant.
+
+### "Un autre passage est déjà en cours"
+
+Deux exécutions ont démarré en même temps (planification en double, ou lancement
+manuel pendant un passage). La seconde s'arrête d'elle-même : c'est sans conséquence.
 
 ### Les notifications macOS n'apparaissent pas
 

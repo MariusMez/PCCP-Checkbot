@@ -97,4 +97,5 @@ Copiez `config.example.json` en `config.json` (ignoré par git : il contient l'U
 | Fichier | Rôle |
 |---------|------|
 | `state.json` | Objets vus sur la PCCP et objets déjà annoncés |
+| `state.json.lock` | Verrou : empêche deux passages simultanés |
 | `watch.log` | Journal des vérifications (via `cron_wrapper.sh`) |

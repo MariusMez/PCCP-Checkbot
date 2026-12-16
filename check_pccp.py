@@ -29,6 +29,11 @@ import argparse
 import subprocess
 import platform
 
+try:
+    import fcntl
+except ImportError:   # hors Unix : pas de verrou
+    fcntl = None
+
 # ─── Fichiers ──────────────────────────────────────────────────────────────
 SCRIPT_DIR  = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(SCRIPT_DIR, "config.json")
@@ -87,7 +92,9 @@ def load_config() -> dict:
                 user = json.load(f)
             cfg.update(user)
         except Exception as e:
-            print(f"[WARN] Erreur lecture config.json : {e}", file=sys.stderr)
+            # Continuer avec les réglages par défaut couperait Discord sans le
+            # dire, et les objets seraient quand même marqués comme annoncés.
+            sys.exit(f"[ERROR] config.json illisible ({e}) : corrigez-le, rien n'a été fait.")
     return cfg
 
 
@@ -240,8 +247,11 @@ def evaluate(obj: dict, jd_now: float, is_night: bool, cfg: dict) -> dict:
 # Parsing PCCP
 # ═══════════════════════════════════════════════════════════════════════════
 
-def fetch_pccp() -> list:
-    """Télécharge et parse pccp.txt du MPC."""
+def fetch_pccp():
+    """
+    Télécharge et parse pccp.txt du MPC. Renvoie la liste des objets (vide si
+    la PCCP est vide), ou None si la page est injoignable ou illisible.
+    """
     try:
         req = urllib.request.Request(PCCP_URL,
                                      headers={"User-Agent": USER_AGENT})
@@ -249,7 +259,7 @@ def fetch_pccp() -> list:
             raw = r.read().decode("utf-8", errors="replace")
     except Exception as e:
         print(f"[ERROR] Impossible de récupérer pccp.txt : {e}", file=sys.stderr)
-        return []
+        return None
 
     objects = []
     for line in raw.splitlines():
@@ -276,6 +286,9 @@ def fetch_pccp() -> list:
                                 nobs=nobs, arc=arc))
         except (ValueError, IndexError):
             continue
+    if not objects and raw.strip():
+        print("[ERROR] pccp.txt reçu mais illisible (format inattendu)", file=sys.stderr)
+        return None
     return objects
 
 
@@ -302,7 +315,7 @@ def eph_query(cfg: dict, desigs: list) -> str:
         q += [("Parallax", "1"), ("obscode", code),
               ("long", ""), ("lat", ""), ("alt", "")]
     else:
-        q += [("Parallax", "2"), ("obscode", "500"), ("long", cfg["obs_lon"]),
+        q += [("Parallax", "2"), ("obscode", "500"), ("long", cfg["obs_lon"] % 360),
               ("lat", cfg["obs_lat"]), ("alt", cfg["obs_alt"])]
     q += [("int", "1"),    # pas de 30 min
           ("start", "0"), ("raty", "a"),
@@ -316,9 +329,12 @@ def parse_ephemerides(raw: str) -> dict:
     """Page de résultats du MPC → {désignation: [lignes d'éphéméride]}."""
     out, cur = {}, None
     for line in raw.splitlines():
-        m = re.match(r"\s*<p><b>([^<\s]+)</b>", line)
-        if m:
-            cur = out.setdefault(m.group(1), [])
+        if "<p><b>" in line:
+            # En-tête d'objet. Le MPC complète les noms courts par des espaces
+            # (« <b>PGC001 </b> ») ; un en-tête non reconnu ferme l'objet courant
+            # pour que ses lignes n'aillent jamais à l'objet précédent.
+            m = re.match(r"\s*<p><b>\s*([^<\s]+)\s*</b>", line)
+            cur = out.setdefault(m.group(1), []) if m else None
             continue
         if cur is None:
             continue
@@ -656,6 +672,22 @@ def load_state() -> dict:
     return state
 
 
+def acquire_lock():
+    """
+    Verrou exclusif pour la durée d'un passage : deux exécutions simultanées
+    annonceraient le même objet deux fois. Renvoie le fichier verrou (à fermer
+    en fin de passage), ou None si un autre passage est en cours.
+    """
+    lock = open(STATE_FILE + ".lock", "w")
+    if fcntl:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock.close()
+            return None
+    return lock
+
+
 def save_state(s: dict):
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w") as f:
@@ -671,13 +703,15 @@ def notify_macos(title: str, body: str, subtitle: str = "", sound: str = "Glass"
     """Envoie une notification Notification Center via osascript."""
     if platform.system() != "Darwin":
         return
-    parts = [f'display notification "{body}"', f'with title "{title}"']
-    if subtitle:
-        parts.append(f'subtitle "{subtitle}"')
-    if sound:
-        parts.append(f'sound name "{sound}"')
+    # Les textes sont passés en arguments (argv), jamais insérés dans le code
+    # AppleScript : une désignation contenant un guillemet ne peut rien exécuter.
+    script, args = "display notification (item 1 of argv) with title (item 2 of argv)", [body, title]
+    for clause, value in (("subtitle", subtitle), ("sound name", sound)):
+        if value:
+            args.append(value)
+            script += f" {clause} (item {len(args)} of argv)"
     try:
-        subprocess.run(["osascript", "-e", " ".join(parts)],
+        subprocess.run(["osascript", "-e", "on run argv", "-e", script, "-e", "end run", *args],
                        check=False, capture_output=True, timeout=5)
     except Exception as e:
         print(f"[WARN] Notification macOS : {e}", file=sys.stderr)
@@ -775,7 +809,7 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False) -> lis
                                      f" · objet à {flip['alt']:.0f}° de haut\n{txt['flip_note']}")})
     elif cfg.get("ephemerides", True):
         fields.append({"name": "Éphémérides", "inline": False,
-                       "value": "Indisponibles auprès du MPC pour l'instant — "
+                       "value": "Pas d'éphémérides exploitables pour cette nuit — "
                                 f"voir la [page PCCP]({PCCP_PAGE})."})
 
     for f in fields:
@@ -917,6 +951,17 @@ def object_lines(o: dict, is_new: bool, cfg: dict) -> list:
 
 
 def main():
+    lock = acquire_lock()
+    if lock is None:
+        print("Un autre passage est déjà en cours : celui-ci est abandonné.")
+        return
+    try:
+        check()
+    finally:
+        lock.close()
+
+
+def check():
     cfg = load_config()
 
     max_sun = cfg["max_sun_alt"]
@@ -933,12 +978,20 @@ def main():
 
     # ── Récupération PCCP ───────────────────────────────────────────────
     objects = fetch_pccp()
-    if not objects:
+    if objects is None:
         print(f"[{time_str}] Aucun objet récupéré (erreur réseau ?).")
         return
 
+    state = load_state()
+    if not objects:
+        # PCCP vide : on note seulement le passage. Ainsi un premier lancement
+        # sur une PCCP vide compte, et les objets suivants seront bien annoncés.
+        print(f"[{time_str}] La PCCP est vide.")
+        state["last_check"] = time_str
+        save_state(state)
+        return
+
     # ── Objets à évaluer ────────────────────────────────────────────────
-    state      = load_state()
     first_run  = state["last_check"] is None
     current    = {o["desig"] for o in objects}
     new_desigs = current - set(state["seen"])
@@ -1037,7 +1090,7 @@ def preview(desig: str, send: bool):
     is_night = sun_alt(jd_now, cfg["obs_lat"], cfg["obs_lon"]) < cfg["max_sun_alt"]
     time_str = now.strftime("%Y-%m-%d %H:%M UTC")
 
-    objects = {o["desig"]: o for o in fetch_pccp()}
+    objects = {o["desig"]: o for o in fetch_pccp() or []}
     if desig not in objects:
         sys.exit(f"{desig} n'est pas sur la PCCP. Objets actuels : {', '.join(objects) or 'aucun'}")
 
