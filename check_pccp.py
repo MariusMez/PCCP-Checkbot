@@ -41,6 +41,7 @@ STATE_FILE  = os.path.join(SCRIPT_DIR, "state.json")
 PCCP_URL    = "https://data.minorplanetcenter.net/iau/NEO/pccp.txt"
 PCCP_PAGE   = "https://data.minorplanetcenter.net/iau/NEO/pccp_tabular.html"
 MPC_EPH_URL = "https://minorplanetcenter.net/cgi-bin/confirmeph2.cgi"
+MPC_OBS_URL = "https://minorplanetcenter.net/cgi-bin/showobsorbs.cgi"   # astrométrie des objets à confirmer
 USER_AGENT  = "CometWatch-R85/1.3"
 
 
@@ -874,7 +875,11 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False,
         {"name": "Score PCCP",    "value": f"{obj['score']}%",         "inline": True},
         {"name": "Magnitude",     "value": f"{obj['mag']:.1f}",         "inline": True},
         {"name": "Découverte",    "value": obj["disc"],                  "inline": True},
-        {"name": "Observations",  "value": f"{obj.get('nobs', '?')} (arc {obj.get('arc', '?')} j)", "inline": True},
+        # Le lien ouvre l'astrométrie publiée par le MPC (format 80 colonnes), tant que
+        # l'objet est sur la PCCP
+        {"name": "Observations", "inline": True,
+         "value": f"{obj.get('nobs', '?')} (arc {obj.get('arc', '?')} j)\n"
+                  f"[Liste des observations]({observations_url(obj['desig'])})"},
         {"name": "RA / Dec",
          "value": f"RA {format_ra(obj['ra_h'])}  |  Dec {obj['dec_d']:+.2f}°",
          "inline": False},
@@ -960,15 +965,23 @@ def comparable(embeds: list) -> list:
     return json.loads(json.dumps([{k: v for k, v in e.items() if k != "footer"} for e in embeds]))
 
 
+def observations_url(desig: str) -> str:
+    """Page du MPC qui liste les observations d'un objet de la PCCP."""
+    return f"{MPC_OBS_URL}?{urllib.parse.urlencode({'Obj': desig, 'obs': 'y'})}"
+
+
 def removed_embeds(desig: str, embeds: list, time_str: str) -> list:
     """Dernier état d'un message suivi, quand son objet a quitté la PCCP."""
+    # Sans les liens vers les observations : le MPC ne les sert plus pour un objet retiré
+    fields = [dict(f, value="\n".join(l for l in f["value"].split("\n") if MPC_OBS_URL not in l))
+              for f in embeds[0].get("fields", [])[:5]]   # désignation et données PCCP
     return [{
         "title":       f"⚪ {desig} — Retiré de la PCCP",
         "description": (f"Cet objet n'est plus sur la PCCP (constaté le {time_str}) : le MPC l'a "
                         "confirmé, désigné ou écarté. Les éphémérides de ce message ne sont plus "
                         "tenues à jour."),
         "color":       0x95A5A6,   # gris
-        "fields":      embeds[0].get("fields", [])[:5],   # désignation et données PCCP
+        "fields":      fields,
         "footer":      {"text": f"PCCP Watch R85 — Antibes | Mis à jour le {time_str}"},
         "url":         PCCP_PAGE,
     }]

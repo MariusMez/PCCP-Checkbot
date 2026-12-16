@@ -218,6 +218,9 @@ Chaque objet fait l'objet d'un message à deux embeds.
   mobile) la copie
 - Score PCCP, magnitude, RA/Dec, altitude, fenêtre d'observation (UTC et heure locale
   de chaque lecteur)
+- **Observations** : nombre et arc, avec un lien vers la page du MPC qui liste
+  l'astrométrie de l'objet (format 80 colonnes). Le lien est retiré quand l'objet quitte
+  la PCCP, le MPC ne servant plus cette page
 - **Déplacement vu de l'observatoire** : vitesse en "/min et angle de position (P.A.,
   compté du nord vers l'est)
 - **Lune** : fraction éclairée, distance à l'objet, présence pendant la fenêtre, et

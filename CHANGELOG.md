@@ -16,6 +16,8 @@ Les changements notables de PCCP Comet Watch, du plus récent au plus ancien.
   tient ensuite à jour (pour les objets annoncés avant la mise en place du suivi).
 - Lien direct, sous le tableau, vers la page du MPC qui calcule les éphémérides de
   l'objet pour l'observatoire.
+- Lien, dans le champ « Observations », vers la page du MPC qui liste les observations
+  de l'objet.
 
 ### Modifié
 - Les heures de la fenêtre d'observation tombent sur des minutes entières : l'heure
