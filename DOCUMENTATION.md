@@ -218,6 +218,8 @@ Chaque objet fait l'objet d'un message à deux embeds.
   mobile) la copie
 - Score PCCP, magnitude, RA/Dec, altitude, fenêtre d'observation (UTC et heure locale
   de chaque lecteur)
+- Dates au format JJ-MM-AAAA ; la découverte, donnée en jour décimal par le MPC, est
+  affichée avec son heure approchée (« 15-12-2026 ≈ 12 h UTC »)
 - **Observations** : nombre et arc, avec un lien vers la page du MPC qui liste
   l'astrométrie de l'objet (format 80 colonnes). Le lien est retiré quand l'objet quitte
   la PCCP, le MPC ne servant plus cette page
@@ -394,8 +396,9 @@ où L = longitude écliptique moyenne, g = anomalie moyenne.
 
 ### Fenêtre d'observation
 
-L'algorithme scrute les 25 prochaines heures par pas de 10 minutes et identifie
-les plages où simultanément :
+L'algorithme scrute les 25 prochaines heures par pas de 10 minutes, puis affine les
+bornes à la minute (première et dernière minute valides), et identifie les plages où
+simultanément :
 - Altitude du Soleil < `max_sun_alt` (nuit)
 - Altitude de l'objet ≥ `min_alt_obj`
 
@@ -408,7 +411,7 @@ sa magnitude est ≤ `max_mag`. Un objet haut seulement en plein jour n'est pas 
 |---------------------|----------------|
 | Position du Soleil  | ~1°            |
 | Altitude objet      | ~0.1°          |
-| Fenêtre d'obs.      | ~10 min        |
+| Fenêtre d'obs.      | quelques min   |
 | GMST                | < 0.01°        |
 
 Cette précision est largement suffisante pour la planification d'observations.

@@ -20,8 +20,12 @@ Les changements notables de PCCP Comet Watch, du plus récent au plus ancien.
   de l'objet.
 
 ### Modifié
-- Les heures de la fenêtre d'observation tombent sur des minutes entières : l'heure
-  UTC et l'heure locale affichées concordent toujours.
+- Les bornes de la fenêtre d'observation sont calculées à la minute près, au lieu de
+  déborder jusqu'à 10 min après la fin de la nuit ; l'heure UTC et l'heure locale
+  affichées concordent toujours, et l'en-tête d'un message suivi donne le même début
+  que le champ « Fenêtre d'observation ».
+- Dates des messages Discord au format JJ-MM-AAAA ; la date de découverte est affichée
+  avec son heure approchée (« 15-12-2026 ≈ 12 h UTC »).
 - L'état est enregistré dès l'annonce : un passage interrompu ne fait pas republier
   l'alerte.
 

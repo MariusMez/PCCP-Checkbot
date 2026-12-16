@@ -177,16 +177,31 @@ def night_windows(ra_h: float, dec_d: float, jd0: float,
     """
     Créneaux (début, fin) en jours juliens, dans les 25 prochaines heures,
     où il fait nuit ET où l'objet est au-dessus de min_alt (2 au maximum).
+    Recherche par pas de 10 min, puis bornes affinées à la minute : la première
+    et la dernière minute où les deux conditions sont remplies.
     """
-    windows, in_w, w_start = [], False, None
+    minute = 1 / 1440.0
+
+    def ok(jd):
+        return sun_alt(jd, lat, lon) < max_sun and altitude(ra_h, dec_d, jd, lat, lon) >= min_alt
+
+    def flip(jd_before, jd_after, wanted):
+        """Première minute, entre deux pas de 10 min, où l'état devient `wanted`."""
+        for m in range(1, 10):
+            if ok(jd_before + m * minute) == wanted:
+                return jd_before + m * minute
+        return jd_after
+
+    windows, in_w, w_start, prev = [], False, None, None
     for step in range(0, 25 * 60, 10):
         jd = jd0 + step / 1440.0
-        ok = sun_alt(jd, lat, lon) < max_sun and altitude(ra_h, dec_d, jd, lat, lon) >= min_alt
-        if ok and not in_w:
-            in_w, w_start = True, jd
-        elif not ok and in_w:
+        good = ok(jd)
+        if good and not in_w:
+            in_w, w_start = True, (jd if prev is None else flip(prev, jd, True))
+        elif not good and in_w:
             in_w = False
-            windows.append((w_start, jd))
+            windows.append((w_start, flip(prev, jd, False) - minute))
+        prev = jd
         if len(windows) >= 2:
             break
     if in_w:
@@ -663,7 +678,7 @@ def eph_table(runs: list, flip=None) -> str:
         for r in run:
             d = r["dt"].date()
             if d != last_date:
-                lines.append(f"── {d.isoformat()} ──")
+                lines.append(f"── {d:%d-%m-%Y} ──")
                 last_date = d
             elif r is run[0] and k:
                 lines.append("···")
@@ -817,6 +832,25 @@ def clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def fr_dates(text: str) -> str:
+    """Dates AAAA-MM-JJ d'un texte → JJ-MM-AAAA, pour l'affichage."""
+    return re.sub(r"\b(\d{4})-(\d{2})-(\d{2})\b", r"\3-\2-\1", text)
+
+
+def fr_discovery(disc: str) -> str:
+    """
+    Date de découverte de la PCCP (« 2026-12-15.5 », jour décimal UTC)
+    → « 15-12-2026 ≈ 12 h UTC ».
+    """
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})(\.\d+)?", disc.strip())
+    if not m:
+        return disc
+    text = f"{int(m.group(3)):02d}-{int(m.group(2)):02d}-{m.group(1)}"
+    if m.group(4):
+        text += f" ≈ {min(round(float(m.group(4)) * 24), 23)} h UTC"
+    return text
+
+
 def discord_time(dt: datetime.datetime) -> str:
     """Heure affichée par Discord dans le fuseau de chaque lecteur."""
     return f"<t:{int(dt.replace(tzinfo=datetime.timezone.utc).timestamp())}:t>"
@@ -842,26 +876,30 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False,
     site  = str(cfg.get("obs_code", "")).strip() or "R85"
     plan  = obj.get("plan")
     label = "🧪 TEST — " if test else ""
+    stamp = fr_dates(time_str)
     if tracking:
         color = 0x3498DB   # bleu
         title = f"{label}🔭 {obj['desig']} — Comète possible PCCP (suivi)"
         if plan:
+            # Même début que le champ « Fenêtre d'observation »
+            start = (jd_to_datetime(obj["windows"][0][0]) if obj.get("windows")
+                     else plan["run"][0]["dt"])
             description = (f"Tenu à jour · prochaine fenêtre depuis {site} : "
-                           f"{plan['run'][0]['dt']:%Y-%m-%d %H:%M} UTC")
+                           f"{start:%d-%m-%Y %H:%M} UTC")
         else:
             description = (f"Tenu à jour · aucune fenêtre de nuit depuis {site} "
                            "dans les éphémérides du MPC")
         if obj["mag"] > cfg["max_mag"]:
             description += (f"\n⚠️ Magnitude {obj['mag']:.1f}, au-delà de la limite "
                             f"de l'instrument ({cfg['max_mag']:g})")
-        footer = f"PCCP Watch R85 — Antibes | Mis à jour le {time_str}"
+        footer = f"PCCP Watch R85 — Antibes | Mis à jour le {stamp}"
     else:
         color = 0x00FF00 if obj["obs_now"] else 0xFFAA00   # vert / orange
         title = (f"{label}{'🟢' if obj['obs_now'] else '🟡'} {obj['desig']} "
                  "— Nouvelle comète possible PCCP")
         description = (f"**Observable maintenant** depuis {site} !" if obj["obs_now"]
                        else f"Observable ce soir depuis {site}")
-        footer = f"PCCP Watch R85 — Antibes | {time_str}"
+        footer = f"PCCP Watch R85 — Antibes | {stamp}"
 
     window = obj.get("window", "—")
     if obj.get("windows"):
@@ -874,7 +912,7 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False,
         {"name": "Désignation temporaire", "value": f"```\n{obj['desig']}\n```", "inline": False},
         {"name": "Score PCCP",    "value": f"{obj['score']}%",         "inline": True},
         {"name": "Magnitude",     "value": f"{obj['mag']:.1f}",         "inline": True},
-        {"name": "Découverte",    "value": obj["disc"],                  "inline": True},
+        {"name": "Découverte",    "value": fr_discovery(obj["disc"]),    "inline": True},
         # Le lien ouvre l'astrométrie publiée par le MPC (format 80 colonnes), tant que
         # l'objet est sur la PCCP
         {"name": "Observations", "inline": True,
@@ -972,17 +1010,18 @@ def observations_url(desig: str) -> str:
 
 def removed_embeds(desig: str, embeds: list, time_str: str) -> list:
     """Dernier état d'un message suivi, quand son objet a quitté la PCCP."""
+    stamp = fr_dates(time_str)
     # Sans les liens vers les observations : le MPC ne les sert plus pour un objet retiré
     fields = [dict(f, value="\n".join(l for l in f["value"].split("\n") if MPC_OBS_URL not in l))
               for f in embeds[0].get("fields", [])[:5]]   # désignation et données PCCP
     return [{
         "title":       f"⚪ {desig} — Retiré de la PCCP",
-        "description": (f"Cet objet n'est plus sur la PCCP (constaté le {time_str}) : le MPC l'a "
+        "description": (f"Cet objet n'est plus sur la PCCP (constaté le {stamp}) : le MPC l'a "
                         "confirmé, désigné ou écarté. Les éphémérides de ce message ne sont plus "
                         "tenues à jour."),
         "color":       0x95A5A6,   # gris
         "fields":      fields,
-        "footer":      {"text": f"PCCP Watch R85 — Antibes | Mis à jour le {time_str}"},
+        "footer":      {"text": f"PCCP Watch R85 — Antibes | Mis à jour le {stamp}"},
         "url":         PCCP_PAGE,
     }]
 
