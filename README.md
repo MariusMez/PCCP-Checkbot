@@ -10,6 +10,10 @@ MPC de la nuit pour l'observatoire (pointage NINA), la vitesse et la direction d
 déplacement, l'incidence de la Lune, les poses conseillées pour Tycho, le meilleur créneau
 et l'heure du retournement au méridien s'il tombe pendant la fenêtre.
 
+Tant qu'un objet reste sur la PCCP, son message Discord est tenu à jour pour toujours
+décrire la nuit à venir ; quand il en sort, le message l'indique. Voir le
+[journal des modifications](CHANGELOG.md).
+
 ---
 
 ## Installation sur macOS
@@ -67,6 +71,9 @@ python3 ~/comet-watch/check_pccp.py --preview C471271
 
 # Idem, et le publie sur Discord comme message marqué « TEST »
 python3 ~/comet-watch/check_pccp.py --preview C471271 --send
+
+# Aperçu de la version « suivi », telle qu'un message tenu à jour
+python3 ~/comet-watch/check_pccp.py --preview C471271 --update
 ```
 
 ---
@@ -82,6 +89,7 @@ Copiez `config.example.json` en `config.json` (ignoré par git : il contient l'U
 | `max_sun_alt` | `-12.0` | Seuil nuit (-12 nautique, -18 astronomique) |
 | `obs_lat` / `obs_lon` | `43.60` / `7.07181` | Position de R85 (degrés N / E) |
 | `discord_enabled` / `discord_webhook_url` | `false` / — | Alertes Discord |
+| `discord_update` | `true` | Tenir à jour les messages Discord déjà publiés |
 | `macos_notify` | `true` | Notification macOS |
 | `ephemerides` / `obs_code` | `true` / `R85` | Éphémérides MPC jointes à l'alerte, pour ce code d'observatoire |
 | `fwhm_arcsec` / `max_trail_fwhm` | `3.0` / `0.5` | FWHM typique ("), et filé maximal toléré par pose en FWHM |
@@ -96,6 +104,6 @@ Copiez `config.example.json` en `config.json` (ignoré par git : il contient l'U
 
 | Fichier | Rôle |
 |---------|------|
-| `state.json` | Objets vus sur la PCCP et objets déjà annoncés |
+| `state.json` | Objets vus sur la PCCP, objets déjà annoncés, messages Discord suivis |
 | `state.json.lock` | Verrou : empêche deux passages simultanés |
 | `watch.log` | Journal des vérifications (via `cron_wrapper.sh`) |

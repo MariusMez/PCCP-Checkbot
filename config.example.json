@@ -19,5 +19,6 @@
   "macos_sound": "Glass",
   "discord_enabled": false,
   "discord_webhook_url": "https://discord.com/api/webhooks/VOTRE_ID/VOTRE_TOKEN",
-  "discord_mention": ""
+  "discord_mention": "",
+  "discord_update": true
 }

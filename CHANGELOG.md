@@ -1,0 +1,54 @@
+# Journal des modifications
+
+Les changements notables de PCCP Comet Watch, du plus récent au plus ancien.
+
+## [1.3] — 2026-12-16
+
+### Ajouté
+- **Messages Discord tenus à jour** ([#1](https://github.com/MariusMez/PCCP-Checkbot/issues/1)) :
+  tant qu'un objet reste sur la PCCP, son message est modifié pour décrire la nuit à
+  venir (éphémérides, fenêtre, déplacement, Lune, poses, meilleur créneau, méridien).
+  Il n'est modifié que si son contenu change. Quand l'objet quitte la PCCP, le message
+  passe à « Retiré de la PCCP ». Réglage `discord_update`.
+- `--preview DESIGNATION --update` : aperçu de la version « suivi » d'un message.
+
+### Modifié
+- Les heures de la fenêtre d'observation sont arrondies à la minute la plus proche
+  (05:30 au lieu de 05:29).
+
+## [1.2] — 2026-12-16
+
+### Ajouté
+- Alerte Discord enrichie : champ « Désignation temporaire » copiable, éphémérides
+  topocentriques du MPC pour la nuit (pas de 30 min), déplacement en "/min et P.A.,
+  incidence de la Lune, poses conseillées pour Tycho, durée minimale, meilleur créneau.
+- Heure du retournement au méridien quand il tombe pendant la fenêtre d'observation.
+- `--preview DESIGNATION [--send]` : aperçu du message d'un objet, sans toucher à l'état.
+- Verrou `state.json.lock` : un seul passage à la fois.
+- Icône du bot Discord.
+
+### Modifié
+- Un objet est annoncé au premier passage où il est observable, même s'il ne l'était
+  pas à son arrivée sur la PCCP ; un envoi Discord échoué est retenté au passage suivant.
+- Pose unitaire conseillée : filé d'une demi-FWHM (`30 × FWHM / v`), arrondie vers le
+  bas à un palier ; durée cumulée par mesure indépendante de la pose unitaire.
+- Un message Discord par objet.
+- Source PCCP : `data.minorplanetcenter.net`.
+- `state.json` distingue les objets vus (`seen`) des objets annoncés (`notified`).
+- Les fichiers d'état ne sont plus suivis par git.
+
+### Corrigé
+- Plus d'alerte « Observable ce soir » pour un objet haut seulement en plein jour.
+- Éphémérides des désignations de moins de 7 caractères (ex. `PGC001`).
+- Une PCCP vide au premier lancement ne fait plus manquer les objets suivants.
+- Un `config.json` mal formé arrête le script au lieu de couper Discord en silence.
+- Notification macOS : les textes ne sont plus insérés dans le code AppleScript.
+- Sans `obs_code`, une longitude ouest est acceptée par le service d'éphémérides.
+
+### Retiré
+- Intégration OpenClaw (`alert_pending.json`, `heartbeat_alert.flag`).
+
+## [1.1] — 2026-02-20
+
+- Première version publiée : surveillance de la PCCP, calcul d'observabilité depuis
+  R85, notifications macOS et Discord.

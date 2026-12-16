@@ -150,7 +150,8 @@ Voir [section 6](#6-planification-automatique-launchagent).
 
   "discord_enabled":     false,   // true pour activer Discord
   "discord_webhook_url": "",      // URL du webhook Discord (voir section 5)
-  "discord_mention":     ""       // "@here" ou "<@&ROLE_ID>" ou "" pour aucune mention
+  "discord_mention":     "",      // "@here" ou "<@&ROLE_ID>" ou "" pour aucune mention
+  "discord_update":      true     // Tenir à jour les messages déjà publiés (voir section 5)
 }
 ```
 
@@ -234,6 +235,27 @@ P.A. Le titre renvoie vers les éphémérides complètes du MPC.
 
 Si le service d'éphémérides du MPC ne répond pas, l'alerte part quand même, sans ces
 compléments.
+
+### Messages tenus à jour
+
+Avec `discord_update` (activé par défaut), chaque message publié est suivi tant que
+l'objet reste sur la PCCP :
+
+- À la publication, le script demande à Discord l'identifiant du message et le garde
+  dans `state.json`.
+- À chaque passage, il recalcule le message pour la **prochaine nuit** et ne le modifie
+  que si son contenu a changé : nouvelle nuit, orbite révisée par le MPC, nouvelles
+  observations sur la PCCP. Sans changement, rien n'est envoyé.
+- Le message devient alors un message de **suivi** (titre « (suivi) », bandeau bleu) :
+  l'altitude instantanée disparaît, et le pied indique « Mis à jour le … ».
+- Pendant la nuit, le message continue de décrire la nuit entière ; il passe à la nuit
+  suivante quand le MPC la couvre en totalité, quelques heures après l'aube.
+- Quand l'objet quitte la PCCP, le message passe une dernière fois à **« Retiré de la
+  PCCP »** (bandeau gris, sans éphémérides), puis le suivi s'arrête.
+
+À savoir : une modification ne notifie personne et le message reste à sa place dans le
+salon. Les messages publiés avant l'activation du suivi ne sont pas concernés. Si un
+message suivi est supprimé dans Discord, le script arrête simplement de le suivre.
 
 ### Règles de calcul des conseils
 
@@ -395,6 +417,9 @@ python3 ~/comet-watch/check_pccp.py --preview C471271
 # Idem, et publication sur Discord comme message marqué « TEST »
 python3 ~/comet-watch/check_pccp.py --preview C471271 --send
 
+# Aperçu de la version « suivi », telle qu'un message tenu à jour
+python3 ~/comet-watch/check_pccp.py --preview C471271 --update
+
 # Réinitialiser l'état (simule un premier lancement : liste affichée, sans alerte)
 rm ~/comet-watch/state.json && python3 ~/comet-watch/check_pccp.py
 
@@ -412,7 +437,7 @@ bash ~/comet-watch/cron_wrapper.sh
 
 | Fichier               | Description                                            | Sûr à supprimer ? |
 |-----------------------|--------------------------------------------------------|-------------------|
-| `state.json`          | Objets vus sur la PCCP (`seen`) et déjà annoncés (`notified`) | Oui (repart à zéro) |
+| `state.json`          | Objets vus sur la PCCP (`seen`), déjà annoncés (`notified`), messages Discord suivis (`messages`) | Oui (repart à zéro ; les messages déjà publiés ne sont plus tenus à jour) |
 | `state.json.lock`     | Verrou : un seul passage à la fois (pas d'alerte en double) | Oui            |
 | `watch.log`           | Journal horodaté de chaque vérification                | Oui               |
 
@@ -496,5 +521,5 @@ Améliorations possibles :
 
 ---
 
-*PCCP Comet Watch v1.2 — GAPRA / Observatoire R85, Antibes*
+*PCCP Comet Watch v1.3 — GAPRA / Observatoire R85, Antibes*
 *Données : [Minor Planet Center](https://www.minorplanetcenter.net) — IAU*
