@@ -231,7 +231,8 @@ Chaque objet fait l'objet d'un message à deux embeds.
 
 **2. Les éphémérides** : positions topocentriques J2000 au pas de 30 min, pour les
 heures où il fait nuit et où l'objet dépasse `min_alt_obj`, avec altitude, vitesse et
-P.A. Le titre renvoie vers les éphémérides complètes du MPC.
+P.A. Sous le tableau, un lien ouvre la page du MPC qui recalcule ces éphémérides pour
+l'observatoire (`obs_code`) à l'instant du clic ; le titre y renvoie aussi.
 
 Si le service d'éphémérides du MPC ne répond pas, l'alerte part quand même, sans ces
 compléments.

@@ -12,6 +12,8 @@ Les changements notables de PCCP Comet Watch, du plus récent au plus ancien.
   passe à « Retiré de la PCCP » ; si toute la PCCP se vide, après une heure. Réglage
   `discord_update`.
 - `--preview DESIGNATION --update` : aperçu de la version « suivi » d'un message.
+- Lien direct, sous le tableau, vers la page du MPC qui calcule les éphémérides de
+  l'objet pour l'observatoire.
 
 ### Modifié
 - Les heures de la fenêtre d'observation tombent sur des minutes entières : l'heure

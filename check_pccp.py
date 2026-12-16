@@ -938,16 +938,19 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False,
     if plan:
         runs = plan["runs"]
         table = eph_table(runs, plan["flip"])
-        if len(table) > 3800:   # nuit très longue : une ligne par heure suffit
+        if len(table) > 3500:   # nuit très longue : une ligne par heure suffit
             table = eph_table([[r for r in run if r["dt"].minute == 0] or run[:1] for run in runs])
+        # Page du MPC qui recalcule ces éphémérides pour l'observatoire, à l'instant du clic
+        eph_url = f"{MPC_EPH_URL}?{eph_query(cfg, [obj['desig']])}"
         embeds.append({
             "title":       f"📋 Éphémérides {site} — {obj['desig']}",
             "description": clip(f"Nuit, objet à plus de {cfg['min_alt_obj']:g}° · positions "
-                                f"topocentriques J2000, heures UTC\n```\n{table}\n```",
+                                f"topocentriques J2000, heures UTC\n```\n{table}\n```\n"
+                                f"🔗 [Éphémérides complètes pour {site} sur le site du MPC]({eph_url})",
                                 DISCORD_LIMITS["description"]),
             "color":       color,
             "footer":      {"text": "Source : Minor Planet Center"},
-            "url":         f"{MPC_EPH_URL}?{eph_query(cfg, [obj['desig']])}",
+            "url":         eph_url,
         })
     return embeds
 
