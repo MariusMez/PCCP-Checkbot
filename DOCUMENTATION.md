@@ -145,6 +145,11 @@ Voir [section 6](#6-planification-automatique-launchagent).
   "n_measures":         3,     // Mesures astrométriques visées par nuit
   "min_session_min":    30,    // Durée de session plancher (min)
 
+  "weather":          true,  // Météo du site dans le message (voir section 5)
+  "weather_go_pct":   70,    // Observabilité (%) à partir de laquelle le verdict est GO
+  "weather_nogo_pct": 40,    // En dessous : NO GO ; entre les deux : INCERTAIN
+  "weather_links":    [["meteoblue", "https://…"], ["netweather", "https://…"]],  // Liens sous la prévision
+
   "macos_notify": true,     // Activer les notifications macOS
   "macos_sound":  "Glass",  // Son : Glass, Ping, Sosumi, Basso, Hero, Frog…
 
@@ -279,6 +284,41 @@ message suivi est supprimé dans Discord, le script arrête simplement de le sui
 c'est l'adresse du webhook qui est erronée, le suivi est conservé et reprend une fois
 l'adresse corrigée. Le suivi repose sur les éphémérides du MPC : avec
 `ephemerides: false`, il est désactivé.
+
+### Météo du site
+
+Avec `weather` (activé par défaut), le message contient un champ **« Météo à R85
+pendant la fenêtre »**, placé sous la fenêtre d'observation :
+
+```
+🟡 INCERTAIN · observabilité 60 %
+☁️ Nuages 45 % (bas 28 · moyens 12 · hauts 17)
+🌧️ Pluie : risque 30 %, 0.4 mm annoncés · 💧 Humidité jusqu'à 92 %
+00h🟢 01h🟢 02h🟢 03h🟡 04h🔴 05h🔴 (UTC)
+Prévision du 15/12/2026 à 16:00 UTC · Open-Meteo · meteoblue · netweather
+```
+
+Les prévisions viennent d'[Open-Meteo](https://open-meteo.com/) (gratuit, sans clé),
+heure par heure, pour les coordonnées `obs_lat` / `obs_lon` arrondies au centième de
+degré. Seules les heures de la fenêtre d'observation de l'objet sont prises en compte.
+
+Chaque heure reçoit une note de 0 à 100 :
+
+| Facteur | Effet sur la note |
+|---|---|
+| Nuages | 100 moins la couverture la plus gênante : nuages bas, nuages moyens, ou nuages hauts comptés pour 70 % |
+| Pluie | 0 s'il pleut (≥ 0,1 mm dans l'heure) ; sinon note réduite du risque de pluie (50 % de risque → moitié) |
+| Humidité | Sans effet jusqu'à 85 % ; pénalité progressive jusqu'à 95 % (note divisée par deux) ; au-delà, note × 0,3 |
+
+L'**observabilité** est la moyenne de ces notes sur la fenêtre. Le verdict est **GO** à
+partir de `weather_go_pct` (70 %), **NO GO** sous `weather_nogo_pct` (40 %), **INCERTAIN**
+entre les deux ; les pastilles horaires suivent les mêmes seuils. Ces règles sont un
+point de départ à ajuster : elles ne tiennent compte ni du seeing, ni du vent, que ces
+données ne fournissent pas. Les liens de `weather_links` mènent aux pages plus complètes.
+
+Dans un message tenu à jour, la météo est relevée aux mêmes moments que la position
+(crépuscule, chaque heure de la nuit, midi), et dès que la fenêtre change. Si le service
+ne répond pas, l'alerte part sans météo et un message suivi garde son dernier relevé.
 
 ### Règles de calcul des conseils
 

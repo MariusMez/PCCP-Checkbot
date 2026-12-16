@@ -74,6 +74,15 @@ DEFAULT_CONFIG = {
     "n_measures":         3,      # mesures astrométriques visées par nuit
     "min_session_min":    30,     # durée de session plancher (min)
 
+    # Météo du site (Open-Meteo) : nuages, pluie, humidité, verdict GO / NO GO
+    "weather":          True,
+    "weather_go_pct":   70,    # observabilité à partir de laquelle le verdict est GO
+    "weather_nogo_pct": 40,    # en dessous : NO GO ; entre les deux : INCERTAIN
+    "weather_links": [         # pages plus complètes (seeing…), en lien sous la prévision
+        ["meteoblue", "https://www.meteoblue.com/en/weather/outdoorsports/seeing/antibes_france_3037456"],
+        ["netweather", "https://www.netweather.tv/weather-forecasts/travel/world-city-forecasts/737449~antibes,%20Provence-Alpes-Cote%20d'Azur,%20FRANCE"],
+    ],
+
     # Notifications macOS
     "macos_notify": True,
     "macos_sound":  "Glass",   # Glass, Ping, Sosumi, Basso, Hero…
@@ -666,6 +675,182 @@ def row_position(row: dict) -> tuple:
     return h + m / 60 + sec / 3600, sign * (d + dm / 60 + ds / 3600)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# MÉTÉO DU SITE (Open-Meteo)
+# ─────────────────────────────────────────────────────────────────────────────
+# Prévisions horaires gratuites et sans clé : nuages par étage, pluie, humidité.
+# On en tire une note d'observabilité (0–100) pour la fenêtre de l'objet et un
+# verdict GO / INCERTAIN / NO GO. Pas de seeing dans ces données : les liens de
+# weather_links renvoient vers des pages plus complètes.
+
+WEATHER_URL  = "https://api.open-meteo.com/v1/forecast"
+WEATHER_UA   = "CometWatch/1.3"
+WEATHER_VARS = ("cloud_cover", "cloud_cover_low", "cloud_cover_mid", "cloud_cover_high",
+                "precipitation_probability", "precipitation", "relative_humidity_2m")
+HIGH_CLOUD_WEIGHT = 0.7   # un voile d'altitude gêne moins que des nuages bas ou moyens
+_WEATHER = {}             # prévisions du passage en cours (une seule requête)
+
+
+def fetch_weather(cfg: dict):
+    """
+    Prévisions horaires pour l'observatoire : {datetime UTC: {variable: valeur}},
+    ou None si le service ne répond pas. Coordonnées arrondies au centième de
+    degré (≈ 1 km), bien assez pour la météo.
+    """
+    query = urllib.parse.urlencode({
+        "latitude": round(cfg["obs_lat"], 2), "longitude": round(cfg["obs_lon"], 2),
+        "hourly": ",".join(WEATHER_VARS), "forecast_days": 3, "timezone": "GMT",
+    })
+    try:
+        req = urllib.request.Request(f"{WEATHER_URL}?{query}", headers={"User-Agent": WEATHER_UA})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            hourly = json.loads(r.read().decode("utf-8"))["hourly"]
+        hours = {}
+        for i, stamp in enumerate(hourly["time"]):
+            hours[datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M")] = {
+                v: (hourly[v][i] if v in hourly else None) for v in WEATHER_VARS}
+        return hours or None
+    except Exception as e:
+        print(f"[WARN] Météo indisponible : {type(e).__name__} : {e}", file=sys.stderr)
+        return None
+
+
+def site_weather(cfg: dict):
+    """Prévisions du site, demandées une seule fois par passage."""
+    if "hours" not in _WEATHER:
+        _WEATHER["hours"] = fetch_weather(cfg)
+    return _WEATHER["hours"]
+
+
+def hour_score(h: dict) -> int:
+    """
+    Observabilité d'une heure, de 0 à 100 :
+      - ciel : 100 moins la couverture la plus gênante (nuages bas, moyens, ou
+        hauts comptés pour HIGH_CLOUD_WEIGHT) ;
+      - pluie : 0 s'il pleut (≥ 0,1 mm), sinon réduit du risque de pluie ;
+      - humidité : pénalité au-dessus de 85 %, forte à partir de 95 % (rosée, brume).
+    """
+    def num(key):
+        return float(h[key]) if h.get(key) is not None else 0.0
+
+    if num("precipitation") >= 0.1:
+        return 0
+    if all(h.get(k) is None for k in ("cloud_cover_low", "cloud_cover_mid", "cloud_cover_high")):
+        cover = num("cloud_cover")
+    else:
+        cover = max(num("cloud_cover_low"), num("cloud_cover_mid"),
+                    HIGH_CLOUD_WEIGHT * num("cloud_cover_high"))
+    score = (100.0 - min(cover, 100.0)) * (1 - min(num("precipitation_probability"), 100.0) / 100)
+    rh = num("relative_humidity_2m")
+    if rh >= 95:
+        score *= 0.3
+    elif rh > 85:
+        score *= 1 - 0.5 * (rh - 85) / 10
+    return round(max(0.0, min(100.0, score)))
+
+
+def weather_key(window: tuple) -> str:
+    """Repère de la fenêtre couverte par un relevé météo."""
+    return f"{jd_to_datetime(window[0]):%Y-%m-%d %H:%M}/{jd_to_datetime(window[1]):%Y-%m-%d %H:%M}"
+
+
+def weather_summary(hours, window: tuple, now: datetime.datetime):
+    """
+    Résumé météo de la fenêtre d'observation (début, fin en jours juliens) :
+    note moyenne, nuages, pluie, humidité, et note de chaque heure. None sans
+    prévisions pour ces heures. Le résultat va tel quel dans state.json.
+    """
+    if not hours or not window:
+        return None
+    start, end = jd_to_datetime(window[0]), jd_to_datetime(window[1])
+    h, picked = start.replace(minute=0, second=0, microsecond=0), []
+    while h <= end:
+        if h in hours:
+            picked.append((h, hours[h]))
+        h += datetime.timedelta(hours=1)
+    if not picked:
+        return None
+
+    def values(key):
+        return [float(x[key]) for _, x in picked if x.get(key) is not None]
+
+    def mean(key):
+        v = values(key)
+        return round(sum(v) / len(v)) if v else None
+
+    scores = [hour_score(x) for _, x in picked]
+    return {
+        "at":        now.strftime("%Y-%m-%d %H:%M UTC"),
+        "key":       weather_key(window),
+        "score":     round(sum(scores) / len(scores)),
+        "cloud":     mean("cloud_cover"),
+        "low":       mean("cloud_cover_low"),
+        "mid":       mean("cloud_cover_mid"),
+        "high":      mean("cloud_cover_high"),
+        "rain_prob": round(max(values("precipitation_probability"), default=0)),
+        "rain_mm":   round(sum(values("precipitation")), 1),
+        "rh":        round(max(values("relative_humidity_2m"), default=0)),
+        "hours":     [[f"{t:%H}", s] for (t, _), s in zip(picked, scores)],
+    }
+
+
+def weather_level(score: float, cfg: dict) -> tuple:
+    """(pastille, verdict) pour une note d'observabilité."""
+    if score >= cfg["weather_go_pct"]:
+        return "🟢", "GO"
+    if score >= cfg["weather_nogo_pct"]:
+        return "🟡", "INCERTAIN"
+    return "🔴", "NO GO"
+
+
+def weather_field(wx: dict, cfg: dict, site: str) -> dict:
+    """Champ Discord « Météo » d'un résumé de weather_summary."""
+    def pct(v):
+        return "?" if v is None else f"{v:g}"
+
+    icon, verdict = weather_level(wx["score"], cfg)
+    rain = f"🌧️ Pluie : risque {pct(wx['rain_prob'])} %"
+    if wx.get("rain_mm"):
+        rain += f", {wx['rain_mm']:g} mm annoncés"
+    links = "".join(f" · [{label}]({url})" for label, url in cfg.get("weather_links", []))
+    lines = [
+        f"{icon} **{verdict}** · observabilité **{wx['score']} %**",
+        f"☁️ Nuages {pct(wx['cloud'])} % (bas {pct(wx['low'])} · moyens {pct(wx['mid'])} · hauts {pct(wx['high'])})",
+        f"{rain} · 💧 Humidité jusqu'à {pct(wx['rh'])} %",
+        " ".join(f"{hh}h{weather_level(s, cfg)[0]}" for hh, s in wx["hours"]) + " (UTC)",
+        f"Prévision du {fr_dates(wx['at']).replace(' ', ' à ', 1)} · [Open-Meteo](https://open-meteo.com/){links}",
+    ]
+    return {"name": f"Météo à {site} pendant la fenêtre", "inline": False,
+            "value": clip("\n".join(lines), DISCORD_LIMITS["field_value"])}
+
+
+def tracked_weather(entry, view: dict, now: datetime.datetime, cfg: dict):
+    """
+    Météo affichée dans un message suivi. Comme la position, elle est figée
+    entre deux relevés (crépuscule, chaque heure de la nuit, midi : voir
+    position_slot) : une prévision bouge sans cesse de quelques points, et la
+    reprendre à chaque passage ferait modifier le message toutes les 15 minutes.
+    Elle est aussi refaite quand la fenêtre change. Si le service ne répond
+    pas, le dernier relevé de la même fenêtre est gardé.
+    entry : l'entrée de state["messages"], ou None pour un nouveau message.
+    """
+    if not cfg.get("weather", True):
+        return None
+    if view.get("windows"):
+        window = view["windows"][0]
+    elif view.get("plan"):   # fenêtre non calculée : les heures du tableau d'éphémérides
+        run    = view["plan"]["run"]
+        window = (julian_day(run[0]["dt"]), julian_day(run[-1]["dt"]))
+    else:
+        return None
+    wx     = (entry or {}).get("wx")
+    taken  = parse_stamp(wx.get("at")) if isinstance(wx, dict) else None
+    same   = bool(taken) and wx.get("key") == weather_key(window) and "score" in wx and "hours" in wx
+    if same and taken >= position_slot(now, cfg):
+        return wx
+    return weather_summary(site_weather(cfg), window, now) or (wx if same else None)
+
+
 def tracked_position(entry, obj: dict, now: datetime.datetime, cfg: dict) -> dict:
     """
     Position affichée dans un message suivi : celle de la PCCP, figée, et
@@ -849,6 +1034,7 @@ def plan_texts(plan: dict, cfg: dict) -> dict:
 #                id (identifiant Discord), embeds (dernier contenu publié,
 #                sans l'heure), run (lignes d'éphéméride de la nuit affichée),
 #                pos (position affichée et heure de son relevé),
+#                wx (météo affichée, relevée aux mêmes moments),
 #                missing_since (début d'une absence de la PCCP, sinon absent)
 #
 # Un objet est annoncé une seule fois, au premier passage où il est
@@ -1034,6 +1220,8 @@ def build_embeds(obj: dict, cfg: dict, time_str: str, test: bool = False,
         fields.append({"name": "Altitude (maintenant)", "inline": False,
                        "value": f"{obj['alt_now']:.1f}°  (max 24h : {obj['max_alt']:.1f}°)"})
     fields.append({"name": "Fenêtre d'observation", "value": window, "inline": False})
+    if obj.get("weather"):
+        fields.append(weather_field(obj["weather"], cfg, site))
 
     if plan:
         ty, moon, slot = plan["tycho"], plan["moon"], plan["slot"]
@@ -1271,6 +1459,7 @@ def update_tracked(cfg: dict, messages: dict, by_desig: dict, eph,
                 view = tracking_view(by_desig[desig], eph[desig], load_rows(entry.get("run")), now, cfg, pos)
                 if view["partial"]:
                     continue   # la nuit suivante n'est pas encore complète côté MPC
+                view["weather"] = tracked_weather(entry, view, now, cfg)
                 embeds = build_embeds(view, cfg, time_str, tracking=True)
                 if comparable(embeds) == entry["embeds"]:
                     continue   # rien n'a changé
@@ -1292,6 +1481,7 @@ def update_tracked(cfg: dict, messages: dict, by_desig: dict, eph,
             entry["embeds"] = comparable(embeds)
             entry["run"]    = dump_rows(view["plan"]["run"]) if view["plan"] else []
             entry["pos"]    = pos
+            entry["wx"]     = view.get("weather")
             report.append(f"✏️  {desig} : message Discord mis à jour")
         else:
             report.append(f"[WARN] {desig} : mise à jour du message Discord échouée, nouvel essai au prochain passage")
@@ -1370,6 +1560,7 @@ def main():
 
 def check():
     cfg = load_config()
+    _WEATHER.clear()
 
     max_sun = cfg["max_sun_alt"]
 
@@ -1438,6 +1629,10 @@ def check():
         eph = fetch_ephemerides(cfg, wanted + [d for d in tracked if d not in wanted])
         for o in to_alert:
             o["plan"] = observing_plan(o, (eph or {}).get(o["desig"], []), now, cfg)
+    if not first_run and cfg.get("weather", True):
+        for o in to_alert:
+            if o.get("windows"):
+                o["weather"] = weather_summary(site_weather(cfg), o["windows"][0], now)
 
     # ── Rapport texte ────────────────────────────────────────────────────
     lines = [
@@ -1490,11 +1685,13 @@ def check():
                 if sent.get(o["desig"]):
                     pos  = tracked_position(None, o, now, cfg)
                     view = tracking_view(o, (eph or {}).get(o["desig"], []), None, now, cfg, pos)
+                    view["weather"] = tracked_weather(None, view, now, cfg)
                     messages[o["desig"]] = {
                         "id":     sent[o["desig"]],
                         "embeds": comparable(build_embeds(view, cfg, time_str, tracking=True)),
                         "run":    dump_rows(view["plan"]["run"]) if view["plan"] else [],
                         "pos":    pos,
+                        "wx":     view["weather"],
                     }
 
     # L'état n'est enregistré qu'après l'envoi : un objet n'entre dans
@@ -1552,8 +1749,11 @@ def preview(desig: str, send: bool, tracking: bool = False):
     eph = (fetch_ephemerides(cfg, [desig]) or {}) if cfg.get("ephemerides", True) else {}
     if tracking:
         o = dict(tracking_view(o, eph.get(desig, []), None, now, cfg), tracking=True)
+        o["weather"] = tracked_weather(None, o, now, cfg)
     else:
         o["plan"] = observing_plan(o, eph.get(desig, []), now, cfg) if desig in eph else None
+        if cfg.get("weather", True) and o.get("windows"):
+            o["weather"] = weather_summary(site_weather(cfg), o["windows"][0], now)
         if not o["observable"]:
             print(f"ℹ️  {desig} ne serait pas annoncé : {', '.join(o['reasons'])}\n")
 
@@ -1596,6 +1796,7 @@ def track(desig: str):
 
         pos    = tracked_position(None, objects[desig], now, cfg)
         view   = tracking_view(objects[desig], eph[desig], None, now, cfg, pos)
+        view["weather"] = tracked_weather(None, view, now, cfg)
         embeds = build_embeds(view, cfg, time_str, tracking=True)
         status, message_id = post_webhook(cfg["discord_webhook_url"].strip(), {"embeds": embeds})
         if status != "ok" or not message_id:
@@ -1606,6 +1807,7 @@ def track(desig: str):
             "embeds": comparable(embeds),
             "run":    dump_rows(view["plan"]["run"]) if view["plan"] else [],
             "pos":    pos,
+            "wx":     view["weather"],
         }
         # Un objet suivi est un objet annoncé : pas de seconde alerte au passage suivant
         state["seen"]     = sorted(set(state["seen"]) | {desig})
