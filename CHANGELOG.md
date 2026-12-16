@@ -13,10 +13,11 @@ Les changements notables de PCCP Comet Watch, du plus récent au plus ancien.
   brièvement puis revient garde son message et n'est pas annoncé deux fois. Réglage
   `discord_update` (demande `ephemerides`).
   La position affichée est relevée au crépuscule, à chaque heure de la nuit, puis à midi.
-- **Météo du site** dans le message : nuages par étage, risque de pluie et humidité
-  prévus pendant la fenêtre (Open-Meteo), pourcentage d'observabilité, verdict GO /
-  INCERTAIN / NO GO et pastille heure par heure. Réglages `weather`, `weather_go_pct`,
-  `weather_nogo_pct`, `weather_links`.
+- **Météo du site** dans le message : nuages par étage, risque de pluie, humidité, vent
+  et rafales prévus pendant la fenêtre (Open-Meteo), pourcentage d'observabilité,
+  verdict GO / INCERTAIN / NO GO et pastille heure par heure. Réglages `weather`,
+  `weather_go_pct`, `weather_nogo_pct`, `weather_wind_max_kmh`, `weather_gust_max_kmh`,
+  `weather_links`.
 - `--preview DESIGNATION --update` : aperçu de la version « suivi » d'un message.
 - `--track DESIGNATION` : publie le message de suivi d'un objet déjà sur la PCCP et le
   tient ensuite à jour (pour les objets annoncés avant la mise en place du suivi).

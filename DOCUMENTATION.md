@@ -148,6 +148,8 @@ Voir [section 6](#6-planification-automatique-launchagent).
   "weather":          true,  // Météo du site dans le message (voir section 5)
   "weather_go_pct":   70,    // Observabilité (%) à partir de laquelle le verdict est GO
   "weather_nogo_pct": 40,    // En dessous : NO GO ; entre les deux : INCERTAIN
+  "weather_wind_max_kmh": 30,  // Vent moyen (km/h) à partir duquel on n'observe plus
+  "weather_gust_max_kmh": 50,  // Rafales (km/h) à partir desquelles on n'observe plus
   "weather_links":    [["meteoblue", "https://…"], ["netweather", "https://…"]],  // Liens sous la prévision
 
   "macos_notify": true,     // Activer les notifications macOS
@@ -294,6 +296,7 @@ pendant la fenêtre »**, placé sous la fenêtre d'observation :
 🟡 INCERTAIN · observabilité 60 %
 ☁️ Nuages 45 % (bas 28 · moyens 12 · hauts 17)
 🌧️ Pluie : risque 30 %, 0.4 mm annoncés · 💧 Humidité jusqu'à 92 %
+💨 Vent jusqu'à 18 km/h · rafales 33 km/h
 00h🟢 01h🟢 02h🟢 03h🟡 04h🔴 05h🔴 (UTC)
 Prévision du 15/12/2026 à 16:00 UTC · Open-Meteo · meteoblue · netweather
 ```
@@ -309,12 +312,13 @@ Chaque heure reçoit une note de 0 à 100 :
 | Nuages | 100 moins la couverture la plus gênante : nuages bas, nuages moyens, ou nuages hauts comptés pour 70 % |
 | Pluie | 0 s'il pleut (≥ 0,1 mm dans l'heure) ; sinon note réduite du risque de pluie (50 % de risque → moitié) |
 | Humidité | Sans effet jusqu'à 85 % ; pénalité progressive jusqu'à 95 % (note divisée par deux) ; au-delà, note × 0,3 |
+| Vent | Sans effet jusqu'à la moitié de la limite, puis la note baisse jusqu'à 0 à la limite : `weather_wind_max_kmh` pour le vent moyen (15 → 30 km/h), `weather_gust_max_kmh` pour les rafales (25 → 50 km/h). Le plus pénalisant des deux compte ; une limite à 0 désactive le critère |
 
 L'**observabilité** est la moyenne de ces notes sur la fenêtre. Le verdict est **GO** à
 partir de `weather_go_pct` (70 %), **NO GO** sous `weather_nogo_pct` (40 %), **INCERTAIN**
 entre les deux ; les pastilles horaires suivent les mêmes seuils. Ces règles sont un
-point de départ à ajuster : elles ne tiennent compte ni du seeing, ni du vent, que ces
-données ne fournissent pas. Les liens de `weather_links` mènent aux pages plus complètes.
+point de départ à ajuster : elles ne tiennent pas compte du seeing, que ces données ne
+fournissent pas. Le vent est celui prévu à 10 m du sol. Les liens de `weather_links` mènent aux pages plus complètes.
 
 Dans un message tenu à jour, la météo est relevée aux mêmes moments que la position
 (crépuscule, chaque heure de la nuit, midi), et dès que la fenêtre change. Si le service

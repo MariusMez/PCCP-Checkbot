@@ -9,7 +9,7 @@ L'alerte Discord donne la désignation temporaire (copiable d'un clic), les éph
 MPC de la nuit pour l'observatoire (pointage NINA), la vitesse et la direction du
 déplacement, l'incidence de la Lune, les poses conseillées pour Tycho, le meilleur créneau
 et l'heure du retournement au méridien s'il tombe pendant la fenêtre. Elle indique
-aussi la météo prévue sur le site pendant la fenêtre (nuages, pluie, humidité), avec un
+aussi la météo prévue sur le site pendant la fenêtre (nuages, pluie, humidité, vent), avec un
 pourcentage d'observabilité et un verdict GO / INCERTAIN / NO GO.
 
 Tant qu'un objet reste sur la PCCP, son message Discord est tenu à jour pour toujours
@@ -97,6 +97,7 @@ Copiez `config.example.json` en `config.json` (ignoré par git : il contient l'U
 | `discord_update` | `true` | Tenir à jour les messages Discord déjà publiés (demande `ephemerides`) |
 | `weather` | `true` | Météo du site (Open-Meteo) et verdict GO / NO GO dans le message |
 | `weather_go_pct` / `weather_nogo_pct` | `70` / `40` | Observabilité à partir de laquelle c'est GO / en dessous de laquelle c'est NO GO |
+| `weather_wind_max_kmh` / `weather_gust_max_kmh` | `30` / `50` | Vent moyen et rafales (km/h) à partir desquels on n'observe plus |
 | `weather_links` | meteoblue, netweather | Liens affichés sous la prévision : `[["nom", "adresse"], …]` |
 | `macos_notify` | `true` | Notification macOS |
 | `ephemerides` / `obs_code` | `true` / `R85` | Éphémérides MPC jointes à l'alerte, pour ce code d'observatoire |

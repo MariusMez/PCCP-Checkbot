@@ -78,6 +78,8 @@ DEFAULT_CONFIG = {
     "weather":          True,
     "weather_go_pct":   70,    # observabilité à partir de laquelle le verdict est GO
     "weather_nogo_pct": 40,    # en dessous : NO GO ; entre les deux : INCERTAIN
+    "weather_wind_max_kmh": 30,   # vent moyen à partir duquel on n'observe plus
+    "weather_gust_max_kmh": 50,   # rafales à partir desquelles on n'observe plus
     "weather_links": [         # pages plus complètes (seeing…), en lien sous la prévision
         ["meteoblue", "https://www.meteoblue.com/en/weather/outdoorsports/seeing/antibes_france_3037456"],
         ["netweather", "https://www.netweather.tv/weather-forecasts/travel/world-city-forecasts/737449~antibes,%20Provence-Alpes-Cote%20d'Azur,%20FRANCE"],
@@ -678,7 +680,7 @@ def row_position(row: dict) -> tuple:
 # ─────────────────────────────────────────────────────────────────────────────
 # MÉTÉO DU SITE (Open-Meteo)
 # ─────────────────────────────────────────────────────────────────────────────
-# Prévisions horaires gratuites et sans clé : nuages par étage, pluie, humidité.
+# Prévisions horaires gratuites et sans clé : nuages par étage, pluie, humidité, vent.
 # On en tire une note d'observabilité (0–100) pour la fenêtre de l'objet et un
 # verdict GO / INCERTAIN / NO GO. Pas de seeing dans ces données : les liens de
 # weather_links renvoient vers des pages plus complètes.
@@ -686,7 +688,8 @@ def row_position(row: dict) -> tuple:
 WEATHER_URL  = "https://api.open-meteo.com/v1/forecast"
 WEATHER_UA   = "CometWatch/1.3"
 WEATHER_VARS = ("cloud_cover", "cloud_cover_low", "cloud_cover_mid", "cloud_cover_high",
-                "precipitation_probability", "precipitation", "relative_humidity_2m")
+                "precipitation_probability", "precipitation", "relative_humidity_2m",
+                "wind_speed_10m", "wind_gusts_10m")   # vent en km/h, à 10 m
 HIGH_CLOUD_WEIGHT = 0.7   # un voile d'altitude gêne moins que des nuages bas ou moyens
 _WEATHER = {}             # prévisions du passage en cours (une seule requête)
 
@@ -722,13 +725,16 @@ def site_weather(cfg: dict):
     return _WEATHER["hours"]
 
 
-def hour_score(h: dict) -> int:
+def hour_score(h: dict, cfg: dict) -> int:
     """
     Observabilité d'une heure, de 0 à 100 :
       - ciel : 100 moins la couverture la plus gênante (nuages bas, moyens, ou
         hauts comptés pour HIGH_CLOUD_WEIGHT) ;
       - pluie : 0 s'il pleut (≥ 0,1 mm), sinon réduit du risque de pluie ;
-      - humidité : pénalité au-dessus de 85 %, forte à partir de 95 % (rosée, brume).
+      - humidité : pénalité au-dessus de 85 %, forte à partir de 95 % (rosée, brume) ;
+      - vent : sans effet jusqu'à la moitié de la limite (weather_wind_max_kmh
+        pour le vent moyen, weather_gust_max_kmh pour les rafales), puis la
+        note baisse jusqu'à 0 à la limite. Le plus pénalisant des deux compte.
     """
     def num(key):
         return float(h[key]) if h.get(key) is not None else 0.0
@@ -746,6 +752,14 @@ def hour_score(h: dict) -> int:
         score *= 0.3
     elif rh > 85:
         score *= 1 - 0.5 * (rh - 85) / 10
+
+    def wind_factor(value, limit):
+        if limit <= 0:
+            return 1.0   # limite désactivée
+        return max(0.0, min(1.0, 2 * (1 - value / limit)))
+
+    score *= min(wind_factor(num("wind_speed_10m"), cfg["weather_wind_max_kmh"]),
+                 wind_factor(num("wind_gusts_10m"), cfg["weather_gust_max_kmh"]))
     return round(max(0.0, min(100.0, score)))
 
 
@@ -754,10 +768,10 @@ def weather_key(window: tuple) -> str:
     return f"{jd_to_datetime(window[0]):%Y-%m-%d %H:%M}/{jd_to_datetime(window[1]):%Y-%m-%d %H:%M}"
 
 
-def weather_summary(hours, window: tuple, now: datetime.datetime):
+def weather_summary(hours, window: tuple, now: datetime.datetime, cfg: dict):
     """
     Résumé météo de la fenêtre d'observation (début, fin en jours juliens) :
-    note moyenne, nuages, pluie, humidité, et note de chaque heure. None sans
+    note moyenne, nuages, pluie, humidité, vent, et note de chaque heure. None sans
     prévisions pour ces heures. Le résultat va tel quel dans state.json.
     """
     if not hours or not window:
@@ -778,7 +792,7 @@ def weather_summary(hours, window: tuple, now: datetime.datetime):
         v = values(key)
         return round(sum(v) / len(v)) if v else None
 
-    scores = [hour_score(x) for _, x in picked]
+    scores = [hour_score(x, cfg) for _, x in picked]
     return {
         "at":        now.strftime("%Y-%m-%d %H:%M UTC"),
         "key":       weather_key(window),
@@ -790,6 +804,8 @@ def weather_summary(hours, window: tuple, now: datetime.datetime):
         "rain_prob": round(max(values("precipitation_probability"), default=0)),
         "rain_mm":   round(sum(values("precipitation")), 1),
         "rh":        round(max(values("relative_humidity_2m"), default=0)),
+        "wind":      round(max(values("wind_speed_10m"), default=0)),
+        "gust":      round(max(values("wind_gusts_10m"), default=0)),
         "hours":     [[f"{t:%H}", s] for (t, _), s in zip(picked, scores)],
     }
 
@@ -817,6 +833,7 @@ def weather_field(wx: dict, cfg: dict, site: str) -> dict:
         f"{icon} **{verdict}** · observabilité **{wx['score']} %**",
         f"☁️ Nuages {pct(wx['cloud'])} % (bas {pct(wx['low'])} · moyens {pct(wx['mid'])} · hauts {pct(wx['high'])})",
         f"{rain} · 💧 Humidité jusqu'à {pct(wx['rh'])} %",
+        f"💨 Vent jusqu'à {pct(wx.get('wind'))} km/h · rafales {pct(wx.get('gust'))} km/h",
         " ".join(f"{hh}h{weather_level(s, cfg)[0]}" for hh, s in wx["hours"]) + " (UTC)",
         f"Prévision du {fr_dates(wx['at']).replace(' ', ' à ', 1)} · [Open-Meteo](https://open-meteo.com/){links}",
     ]
@@ -845,10 +862,11 @@ def tracked_weather(entry, view: dict, now: datetime.datetime, cfg: dict):
         return None
     wx     = (entry or {}).get("wx")
     taken  = parse_stamp(wx.get("at")) if isinstance(wx, dict) else None
-    same   = bool(taken) and wx.get("key") == weather_key(window) and "score" in wx and "hours" in wx
+    same   = (bool(taken) and wx.get("key") == weather_key(window)
+              and all(k in wx for k in ("score", "hours", "wind", "gust")))   # relevé complet
     if same and taken >= position_slot(now, cfg):
         return wx
-    return weather_summary(site_weather(cfg), window, now) or (wx if same else None)
+    return weather_summary(site_weather(cfg), window, now, cfg) or (wx if same else None)
 
 
 def tracked_position(entry, obj: dict, now: datetime.datetime, cfg: dict) -> dict:
@@ -1632,7 +1650,7 @@ def check():
     if not first_run and cfg.get("weather", True):
         for o in to_alert:
             if o.get("windows"):
-                o["weather"] = weather_summary(site_weather(cfg), o["windows"][0], now)
+                o["weather"] = weather_summary(site_weather(cfg), o["windows"][0], now, cfg)
 
     # ── Rapport texte ────────────────────────────────────────────────────
     lines = [
@@ -1753,7 +1771,7 @@ def preview(desig: str, send: bool, tracking: bool = False):
     else:
         o["plan"] = observing_plan(o, eph.get(desig, []), now, cfg) if desig in eph else None
         if cfg.get("weather", True) and o.get("windows"):
-            o["weather"] = weather_summary(site_weather(cfg), o["windows"][0], now)
+            o["weather"] = weather_summary(site_weather(cfg), o["windows"][0], now, cfg)
         if not o["observable"]:
             print(f"ℹ️  {desig} ne serait pas annoncé : {', '.join(o['reasons'])}\n")
 
